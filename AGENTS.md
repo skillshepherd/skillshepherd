@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Gate
+
+`SKIP=no-commit-to-branch pre-commit run --all-files`; CI runs the same as `check`. No code yet: the plan's first chunk replaces it with the pnpm gate.
+
 ## Domain words
 
 - skill: a folder containing `SKILL.md`.
