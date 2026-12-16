@@ -1,0 +1,5 @@
+# Decision Log
+
+| **Decision**                                                                                                                     | **Date**   | **Alternatives Considered**                    | **Reasoning**                                                        | **Detailed doc** | **Made By**      | **Work Required** |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------- | ---------------------------------------------- | -------------------------------------------------------------------- | ---------------- | ---------------- | ----------------- |
+| Config lives in `$XDG_CONFIG_HOME/skillshepherd` (default `~/.config`), the link record in `$XDG_STATE_HOME/skillshepherd` (default `~/.local/state`). | 2026-12-16 | Fixed `~/.config/skillshepherd` for both | Follows the XDG convention; the record is state, not config the owner writes. |                  | Luca Dalla Valle |                   |
