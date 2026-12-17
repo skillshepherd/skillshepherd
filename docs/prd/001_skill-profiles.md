@@ -1,6 +1,6 @@
 # PRD-001: Skill profiles, globally and per project
 
-**Status**: Draft
+**Status**: Approved
 **Date**: 2026-12-07
 
 ## Problem
@@ -23,6 +23,7 @@ The owner can't easily choose which skills are active in Claude Code, Codex and 
 - Migrating agentfiles to this tool — roadmap step 3.
 - Skills from plugins or synced from claude.ai — to put a plugin's skills in profiles, the owner disables the plugin and uses a clone as a source.
 - Turning off a global skill in one project — the owner keeps the base small.
+- Windows — symlinks there need admin rights or Developer Mode; the tool supports Linux and macOS.
 - Cleanup on leaving a project folder — direnv has no leave hook, and leftover links affect only their own project.
 
 ## Domain Concepts
@@ -43,11 +44,14 @@ The owner can't easily choose which skills are active in Claude Code, Codex and 
 
 ### Profiles and requirements
 
-- **R1**: The owner can define a profile that lists skills from any source; profiles may overlap. When several sources have a skill of that name, the profile says which source it means. Skills are found at any depth in a source, except in hidden folders.
+- **R1**: The owner can define a profile that lists skills from any source; profiles may overlap. When several sources have a skill of that name, the profile says which source it means. Skills are found at any depth in a source, except in hidden folders and inside a skill.
 - **R2**: The owner can activate several profiles together: the active skills are the closure of their union.
 - **R3**: The tool rejects an activation in which the profiles want one skill name from two different sources.
 - **R5**: The owner can list profiles and show one.
+- **R20**: A skill's frontmatter `name` must match its folder name, because Claude Code and Codex name a skill by its frontmatter and OpenCode by its folder.
+- **R21**: Sources must not contain one another, or every skill in the inner one would be ambiguous.
 - **R6**: The owner can see a skill's closure as a tree and, separately, the skills its text only mentions by name, as possible dependencies. A mention is never a requirement.
+- **R22**: Names in `requires.yaml` follow the profile rules; an ambiguous one fails only when it affects what is activated.
 
 ### Global and project scope
 
@@ -63,6 +67,8 @@ The owner can't easily choose which skills are active in Claude Code, Codex and 
 - **R17**: A project skill already global from the same source is not linked again in the project, because Codex would list it twice.
 - **R18**: Each git worktree is a project of its own: it has its own links, and only if its checkout has the project file.
 - **R19**: The owner can re-apply the current base profiles, or clear them.
+- **R23**: A symlink at a wanted path that points to exactly the wanted skill becomes a managed link, so a moved project or a lost record needs no cleanup by hand. Records of skills folders that no longer exist are dropped silently.
+- **R24**: The home folder is never a project: its skills folders are the global ones.
 
 ## Invariants
 
@@ -135,9 +141,9 @@ Files the owner writes:
 
 ## Edge Cases
 
-- **Invalid setup** (missing profile or skill; missing project file, except for `prune`; unclear source for a skill; a wanted skill twice in one source; one skill name wanted from two sources, or already global from elsewhere; wanted name taken by something unmanaged): the command fails, says why and changes nothing, in any skills folder. `--quiet` still prints errors.
+- **Invalid setup** (missing profile or skill; missing project file, except for `prune`; unclear source for a skill; a wanted skill twice in one source; one skill name wanted from two sources, or already global from elsewhere; wanted name taken by something unmanaged; a wanted skill whose frontmatter `name` differs from its folder; a source inside another; a project file in the home folder): the command fails, says why and changes nothing, in any skills folder. `--quiet` still prints errors.
 - **Requirement cycle**: valid; each skill is in the closure once.
-- **Managed link replaced by hand**: no longer the tool's, so INV1 protects it.
+- **Managed link replaced by hand**: no longer the tool's, so INV1 protects it, unless it points to exactly the wanted skill (R23).
 - **Session started outside the shell**: direnv doesn't run; `sync` and `status` work by hand.
 
 ## Acceptance Criteria
@@ -170,6 +176,12 @@ Files the owner writes:
 - **AC25** (R18): Given a project and one of its worktrees, both with the project file, when `shepherd sync` runs in the worktree, then only the worktree's links change.
 - **AC26** (R19): Given base profile A was edited, when the owner runs `shepherd base`, then exactly A's new closure is linked globally; with `--none`, no managed link is left globally.
 - **AC27** (R14): Given an invalid setup, when the owner enters a folder whose `.envrc` has `shepherd sync --quiet || true` and then sets a variable, then the error is shown, no link changes and the variable is set.
+- **AC31** (R1): Given skill S contains a subfolder with `SKILL.md`, when profiles are listed or applied, then only S is a skill.
+- **AC32** (R20): Given skill S's frontmatter `name` is T, when a profile with S is activated, then the command fails naming both and changes nothing.
+- **AC33** (R21): Given source X's folder is inside source Y's, when any command runs, then it fails naming both.
+- **AC34** (R22): Given `requires.yaml` has plain `grill` and two sources have `grill`, when a profile needing it is activated, then it fails naming the entry; a profile not needing it succeeds.
+- **AC35** (R23, INV1): Given a synced project moved to a new path, when `shepherd sync` runs there, then its links become managed and nothing changes on disk; a symlink to another target stays unmanaged.
+- **AC36** (R24): Given `~/.skillshepherd.yaml`, when `shepherd sync` runs in the home folder, then it fails naming the file and changes nothing.
 
 ## Open Questions
 
