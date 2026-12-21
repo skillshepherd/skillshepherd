@@ -23,6 +23,7 @@ export type PendingLink = {
 	name: string;
 	stage: string;
 	stagingDirectory?: Identity;
+	stagingContainer?: Identity;
 	link?: LinkIdentity;
 };
 

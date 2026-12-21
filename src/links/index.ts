@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { caseConflicts } from "./case-conflicts.ts";
 import {
 	actualFolder,
 	assertLinkName,
 	assertTarget,
 	entry,
 	folderEntry,
+	type Identity,
 	identity,
 	type LinkIdentity,
 	liveLink,
@@ -52,6 +54,7 @@ type ReconcileOptions = {
 };
 type Boundary =
 	| "intent"
+	| "unrecorded-stage"
 	| "stage"
 	| "prepared"
 	| "published"
@@ -75,17 +78,6 @@ export function inspectLinks(
 		}
 		const current = new Map<string, LinkIdentity>();
 		managed.set(folder, current);
-		// Check before looking up entries: two absent names can still refer
-		// to one path on a case-insensitive destination.
-		const wantedNames = new Map<string, string>();
-		for (const name of request.desired.keys()) {
-			const key = name.normalize("NFD").toUpperCase();
-			const previous = wantedNames.get(key);
-			if (previous !== undefined) {
-				conflicts.push(join(folder, previous), join(folder, name));
-			}
-			wantedNames.set(key, name);
-		}
 		const recorded = state.folders.get(folder);
 		const names = new Set([
 			...(recorded?.keys() ?? []),
@@ -127,41 +119,52 @@ export function inspectLinks(
 	return { changes, conflicts, managed };
 }
 
-function cleanStage(pending: PendingLink) {
-	if (!pending.link) {
-		// A crash can occur between creating the symlink and journaling its
-		// identity. Its name and target alone never authorize removing it.
-		return;
+function sameDirectory(path: string, recorded: Identity) {
+	const stat = entry(path);
+	return (
+		stat?.isDirectory() &&
+		sameIdentity(identity(stat), recorded) &&
+		realPathIfPresent(path) === path
+	);
+}
+
+function removeEmpty(path: string) {
+	try {
+		rmdirSync(path);
+	} catch (error) {
+		if (
+			!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(
+				(error as NodeJS.ErrnoException).code ?? "",
+			)
+		) {
+			throw error;
+		}
 	}
+}
+
+function cleanStage(pending: PendingLink) {
 	const path = resolve(pending.folder, pending.stage);
 	const scratch = dirname(path);
-	if (pending.stagingDirectory) {
-		const stat = entry(scratch);
-		if (
-			!stat?.isDirectory() ||
-			!sameIdentity(identity(stat), pending.stagingDirectory) ||
-			realPathIfPresent(scratch) !== scratch
-		) {
-			return;
-		}
-	} else if (!sameFolder(pending)) {
+	if (
+		pending.stagingDirectory
+			? !sameDirectory(scratch, pending.stagingDirectory)
+			: !sameFolder(pending)
+	) {
 		return;
 	}
-	if (sameLink(liveLink(path), pending.link)) {
+	// A symlink without a recorded identity might be a replacement.
+	if (pending.link && sameLink(liveLink(path), pending.link)) {
 		unlinkSync(path);
 	}
 	if (pending.stagingDirectory) {
-		try {
-			rmdirSync(scratch);
-		} catch (error) {
-			if (
-				!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(
-					(error as NodeJS.ErrnoException).code ?? "",
-				)
-			) {
-				throw error;
-			}
-		}
+		removeEmpty(scratch);
+	}
+	const container = dirname(scratch);
+	if (
+		pending.stagingContainer &&
+		sameDirectory(container, pending.stagingContainer)
+	) {
+		removeEmpty(container);
 	}
 }
 
@@ -191,14 +194,18 @@ function publishLink(
 		throw new Error(`Skills folder disappeared: ${change.folder}`);
 	}
 	const privateState = realPathIfPresent(directory);
-	const parent = dirname(change.folder);
-	const scratchParent =
+	const privateRoot =
 		privateState && entry(privateState)?.dev === stat.dev
 			? privateState
-			: entry(parent)?.dev === stat.dev
-				? parent
-				: change.folder;
-	const scratch = join(scratchParent, `.shepherd-link-${randomUUID()}`);
+			: undefined;
+	const container = join(
+		privateRoot ?? change.folder,
+		`.shepherd-link-${randomUUID()}`,
+	);
+	// A destination-mounted skills folder may have no other writable directory
+	// on its filesystem. Keep uncertain stages in a reserved .git subtree of
+	// our private scratch directory, without editing the project's own metadata.
+	const scratch = privateRoot ? container : join(container, ".git");
 	const staged = join(scratch, change.name);
 	const pending: PendingLink = {
 		folder: change.folder,
@@ -209,22 +216,32 @@ function publishLink(
 	saveJournal(directory, state, pending);
 	boundary?.("intent");
 
-	mkdirSync(scratch, { mode: 0o700 });
+	mkdirSync(container, { mode: 0o700 });
+	if (scratch !== container) {
+		const containerStat = folderEntry(container);
+		if (!containerStat) {
+			throw new Error(`Staging directory disappeared: ${container}`);
+		}
+		pending.stagingContainer = identity(containerStat);
+		mkdirSync(scratch, { mode: 0o700 });
+	}
 	const scratchStat = folderEntry(scratch);
 	if (!scratchStat) {
 		throw new Error(`Staging directory disappeared: ${scratch}`);
 	}
 	pending.stagingDirectory = identity(scratchStat);
+	saveJournal(directory, state, pending);
 	symlinkSync(change.target, staged);
-	boundary?.("stage");
+	boundary?.("unrecorded-stage");
 	const link = liveLink(staged);
 	if (!link || link.target !== change.target) {
 		throw new Error(`Staged skill link changed: ${staged}`);
 	}
 	pending.link = link;
 	saveJournal(directory, state, pending);
-	boundary?.("prepared");
+	boundary?.("stage");
 
+	boundary?.("prepared");
 	if (!sameFolder(pending)) {
 		throw new Error(
 			`Skills folder changed during reconciliation: ${pending.folder}`,
@@ -291,9 +308,14 @@ function reconcile(
 	const journal = loadJournal(directory);
 	const old = stateFromJournal(journal);
 	const plan = inspectLinks(old, requests, options.mode);
-	if (plan.conflicts.length) {
+	const conflicts = plan.conflicts.length
+		? plan.conflicts
+		: requests.flatMap(({ folder, desired }) =>
+				caseConflicts(actualFolder(folder), desired.keys()),
+			);
+	if (conflicts.length) {
 		throw new Error(
-			`Conflicting skill paths:\n${[...new Set(plan.conflicts)].join("\n")}`,
+			`Conflicting skill paths:\n${[...new Set(conflicts)].join("\n")}`,
 		);
 	}
 	options.preflight?.(plan);

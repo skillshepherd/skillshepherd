@@ -15,7 +15,7 @@ import fs, {
 	writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -62,6 +62,7 @@ function setup(t) {
 		two,
 		requests,
 		reconcile,
+		run: fixture.run,
 	};
 }
 
@@ -382,17 +383,149 @@ test("a macOS writer waits for an inherited publisher descriptor before reconcil
 
 test("preflight reports case-equivalent wanted names before creating skills folders", (t) => {
 	const f = setup(t);
-	assert.throws(
-		() =>
-			f.reconcile([
-				["Demo", f.one],
-				["demo", f.two],
-			]),
-		(error) => error.message.includes("Demo") && error.message.includes("demo"),
+	const mkdir = fs.mkdirSync;
+	let caseInsensitiveLookups = 0;
+	t.mock.method(fs, "mkdirSync", (path, options) => {
+		if (basename(dirname(path)).startsWith(".shepherd-case-")) {
+			caseInsensitiveLookups++;
+			return mkdir(join(dirname(path), basename(path).toLowerCase()), options);
+		}
+		return mkdir(path, options);
+	});
+	const rmdir = fs.rmdirSync;
+	t.mock.method(fs, "rmdirSync", (path) =>
+		rmdir(
+			basename(dirname(path)).startsWith(".shepherd-case-")
+				? join(dirname(path), basename(path).toLowerCase())
+				: path,
+		),
 	);
-	missing(f.first);
-	missing(f.second);
+	const stat = fs.lstatSync;
+	t.mock.method(fs, "lstatSync", (path, options) =>
+		stat(
+			basename(dirname(path)).startsWith(".shepherd-case-")
+				? join(dirname(path), basename(path).toLowerCase())
+				: path,
+			options,
+		),
+	);
+	try {
+		syncBuiltinESMExports();
+		assert.throws(
+			() =>
+				f.reconcile([
+					["Demo", f.one],
+					["demo", f.two],
+				]),
+			(error) =>
+				error.message.includes("Demo") && error.message.includes("demo"),
+		);
+		assert.ok(caseInsensitiveLookups >= 2);
+		missing(f.first);
+		missing(f.second);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
 });
+
+test("distinct case variants can coexist on a destination that supports them", (t) => {
+	const f = setup(t);
+	const probe = join(f.root, "case-Probe");
+	writeFileSync(probe, "");
+	const wanted = [
+		["Demo", f.one],
+		["demo", f.two],
+	];
+	if (lstatSync(join(f.root, "case-probe"), { throwIfNoEntry: false })) {
+		assert.throws(() => f.reconcile(wanted), /Conflicting skill paths/);
+		missing(f.first);
+		missing(f.second);
+		return;
+	}
+	f.reconcile(wanted);
+	for (const folder of [f.first, f.second]) {
+		assert.equal(readlinkSync(join(folder, "Demo")), f.one);
+		assert.equal(readlinkSync(join(folder, "demo")), f.two);
+	}
+});
+
+function withoutSameDeviceState(t, state, run) {
+	const stat = fs.lstatSync;
+	t.mock.method(fs, "lstatSync", (path, options) => {
+		const result = stat(path, options);
+		if (path === state && result) {
+			result.dev = -1n;
+		}
+		return result;
+	});
+	try {
+		syncBuiltinESMExports();
+		return run();
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+}
+
+test("cross-device staging needs no writes to the parent of an existing skills folder", (t) => {
+	const f = setup(t);
+	mkdirSync(f.first, { recursive: true });
+	const mkdir = fs.mkdirSync;
+	t.mock.method(fs, "mkdirSync", (path, options) => {
+		if (dirname(path) === dirname(f.first) && path !== f.first) {
+			throw Object.assign(new Error(`permission denied: ${path}`), {
+				code: "EACCES",
+			});
+		}
+		return mkdir(path, options);
+	});
+	withoutSameDeviceState(t, f.state, () => f.reconcile([["demo", f.one]]));
+	assert.equal(readlinkSync(join(f.first, "demo")), f.one);
+});
+
+for (const point of ["unrecorded-stage", "stage"]) {
+	test(`a ${point} interruption on the worktree device leaves Git status clean`, (t) => {
+		const f = setup(t);
+		assert.equal(f.run("git", ["init", "-q"]).status, 0);
+		const interrupted = new Error("interrupted");
+		withoutSameDeviceState(t, f.state, () => {
+			assert.throws(
+				() =>
+					withLinkWriter(
+						f.state,
+						(writer) => {
+							writer.reconcile(f.requests([["demo", f.one]]));
+						},
+						(boundary) => {
+							if (boundary === point) {
+								throw interrupted;
+							}
+						},
+					),
+				interrupted,
+			);
+			const journal = JSON.parse(
+				readFileSync(join(f.state, "links.json"), "utf8"),
+			);
+			const stage = resolve(f.first, journal.pending.stage);
+			f.reconcile([["demo", f.one]]);
+			f.reconcile([]);
+			if (point === "stage") {
+				missing(stage);
+				assert.deepEqual(readdirSync(f.first), []);
+			}
+		});
+		assert.equal(readLinkState(f.state).folders.size, 0);
+		const status = f.run("git", [
+			"status",
+			"--porcelain",
+			"--untracked-files=all",
+		]);
+		assert.equal(status.status, 0, status.stderr);
+		assert.equal(status.stdout, "");
+	});
+}
 
 test("inspection reports drift without writes; prune never creates links", (t) => {
 	const f = setup(t);
@@ -473,6 +606,7 @@ test("records use actual paths, isolate worktrees and forget vanished folders", 
 
 for (const point of [
 	"intent",
+	"unrecorded-stage",
 	"stage",
 	"prepared",
 	"published",
@@ -533,7 +667,7 @@ test("recovery leaves a same-target replacement at an unrecorded staging path", 
 }, async (t) => {
 	const f = setup(t);
 	const wanted = [["demo", f.one]];
-	const worker = child(t, f.state, f.first, wanted, "stage");
+	const worker = child(t, f.state, f.first, wanted, "unrecorded-stage");
 	await worker.line("ready");
 	await worker.line("entered");
 	await worker.line("paused");
