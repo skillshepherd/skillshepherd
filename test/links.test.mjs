@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
 import { once } from "node:events";
-import {
+import fs, {
 	lstatSync,
 	mkdirSync,
 	readdirSync,
@@ -14,7 +14,8 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -270,6 +271,129 @@ test("a path that appears after preflight is not overwritten", (t) => {
 	assert.deepEqual(readdirSync(f.first), ["demo"]);
 });
 
+test("macOS publication cannot overwrite a file arriving at the publication syscall", (t) => {
+	const f = setup(t);
+	const path = join(f.first, "demo");
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const rename = fs.renameSync;
+	const exec = childProcess.execFileSync;
+	let published = false;
+	function insertFile() {
+		published = true;
+		writeFileSync(path, "owner's file", { flag: "wx" });
+	}
+	t.mock.method(fs, "renameSync", (from, to) => {
+		if (to === path) {
+			insertFile();
+		}
+		return rename(from, to);
+	});
+	t.mock.method(childProcess, "execFileSync", (command, args, options) => {
+		if (command === "/bin/ln" && !published) {
+			insertFile();
+		}
+		return exec(command, args, options);
+	});
+	try {
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		syncBuiltinESMExports();
+		assert.throws(
+			() => f.reconcile([["demo", f.one]]),
+			(error) => error.message.includes(path),
+		);
+		assert.equal(published, true);
+		assert.equal(readFileSync(path, "utf8"), "owner's file");
+		missing(f.second);
+
+		unlinkSync(path);
+		f.reconcile([["demo", f.one]]);
+		assert.equal(readlinkSync(path), f.one);
+		assert.equal(readlinkSync(join(f.second, "demo")), f.one);
+	} finally {
+		Object.defineProperty(process, "platform", platform);
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+});
+
+test("a macOS writer waits for an inherited publisher descriptor before reconciling", {
+	timeout: 15_000,
+}, async (t) => {
+	const f = setup(t);
+	mkdirSync(f.state, { recursive: true });
+	const fifo = join(f.state, "publisher.fifo");
+	childProcess.execFileSync("/usr/bin/mkfifo", [fifo]);
+	const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+	const reader = fs.openSync(fifo, O_RDONLY | O_NONBLOCK);
+	const writer = fs.openSync(fifo, O_WRONLY | O_NONBLOCK);
+	const holder = spawn(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			'import { readSync } from "node:fs"; readSync(0, Buffer.alloc(1));',
+		],
+		{ stdio: ["pipe", "ignore", "inherit", writer] },
+	);
+	fs.closeSync(writer);
+	fs.closeSync(reader);
+	t.after(() => holder.kill("SIGKILL"));
+	const holderExited = once(holder, "close");
+
+	const source = `
+		import fs from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		import { withLinkWriter } from ${JSON.stringify(linksModule)};
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		const read = fs.readSync;
+		let reported = false;
+		fs.readSync = (...args) => {
+			try {
+				return read(...args);
+			} catch (error) {
+				if (error.code === "EAGAIN" && !reported) {
+					reported = true;
+					fs.writeSync(1, "waiting\\n");
+				}
+				throw error;
+			}
+		};
+		syncBuiltinESMExports();
+		const [state, folder, target] = process.argv.slice(1);
+		withLinkWriter(state, writer => writer.reconcile([{folder, desired: new Map([["demo", target]])}]));
+	`;
+	const waiter = spawn(
+		process.execPath,
+		["--input-type=module", "-e", source, f.state, f.first, f.one],
+		{ stdio: ["ignore", "pipe", "inherit"] },
+	);
+	t.after(() => waiter.kill("SIGKILL"));
+	const waiterExited = once(waiter, "close");
+	const lines = createInterface({ input: waiter.stdout })[
+		Symbol.asyncIterator
+	]();
+	assert.equal((await lines.next()).value, "waiting");
+	missing(f.first);
+	holder.stdin.end("x");
+	assert.deepEqual(await holderExited, [0, null]);
+	assert.deepEqual(await waiterExited, [0, null]);
+	assert.equal(readlinkSync(join(f.first, "demo")), f.one);
+});
+
+test("preflight reports case-equivalent wanted names before creating skills folders", (t) => {
+	const f = setup(t);
+	assert.throws(
+		() =>
+			f.reconcile([
+				["Demo", f.one],
+				["demo", f.two],
+			]),
+		(error) => error.message.includes("Demo") && error.message.includes("demo"),
+	);
+	missing(f.first);
+	missing(f.second);
+});
+
 test("inspection reports drift without writes; prune never creates links", (t) => {
 	const f = setup(t);
 	f.reconcile([
@@ -402,6 +526,28 @@ test("a killed removal does not delete a replacement when the next writer runs",
 	f.reconcile([]);
 	assert.equal(readFileSync(path, "utf8"), "replacement");
 	missing(join(f.second, "demo"));
+});
+
+test("recovery leaves a same-target replacement at an unrecorded staging path", {
+	timeout: 15_000,
+}, async (t) => {
+	const f = setup(t);
+	const wanted = [["demo", f.one]];
+	const worker = child(t, f.state, f.first, wanted, "stage");
+	await worker.line("ready");
+	await worker.line("entered");
+	await worker.line("paused");
+	const journal = JSON.parse(readFileSync(join(f.state, "links.json"), "utf8"));
+	const stage = resolve(f.first, journal.pending.stage);
+	renameSync(stage, join(f.root, "original-stage"));
+	symlinkSync(f.one, stage);
+	const replacement = identity(stage);
+	await worker.kill();
+
+	f.reconcile(wanted);
+	assert.deepEqual(identity(stage), replacement);
+	assert.equal(readlinkSync(stage), f.one);
+	assert.equal(readlinkSync(join(f.first, "demo")), f.one);
 });
 
 test("a published link is recovered as owned even when the next writer wants another target", {

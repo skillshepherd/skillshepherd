@@ -1,12 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-	linkSync,
-	mkdirSync,
-	renameSync,
-	symlinkSync,
-	unlinkSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	actualFolder,
@@ -19,8 +13,10 @@ import {
 	liveLink,
 	pointsTo,
 	realPathIfPresent,
+	sameIdentity,
 	sameLink,
 } from "./filesystem.ts";
+import { publishSymlink, waitForPublisher } from "./publication.ts";
 import {
 	journalFor,
 	type LinkState,
@@ -79,6 +75,17 @@ export function inspectLinks(
 		}
 		const current = new Map<string, LinkIdentity>();
 		managed.set(folder, current);
+		// Check before looking up entries: two absent names can still refer
+		// to one path on a case-insensitive destination.
+		const wantedNames = new Map<string, string>();
+		for (const name of request.desired.keys()) {
+			const key = name.normalize("NFD").toUpperCase();
+			const previous = wantedNames.get(key);
+			if (previous !== undefined) {
+				conflicts.push(join(folder, previous), join(folder, name));
+			}
+			wantedNames.set(key, name);
+		}
 		const recorded = state.folders.get(folder);
 		const names = new Set([
 			...(recorded?.keys() ?? []),
@@ -121,17 +128,40 @@ export function inspectLinks(
 }
 
 function cleanStage(pending: PendingLink) {
-	if (!sameFolder(pending)) {
+	if (!pending.link) {
+		// A crash can occur between creating the symlink and journaling its
+		// identity. Its name and target alone never authorize removing it.
 		return;
 	}
-	const path = join(pending.folder, pending.stage);
-	const staged = liveLink(path);
-	if (
-		pending.link
-			? sameLink(staged, pending.link)
-			: staged?.target === pending.target
-	) {
+	const path = resolve(pending.folder, pending.stage);
+	const scratch = dirname(path);
+	if (pending.stagingDirectory) {
+		const stat = entry(scratch);
+		if (
+			!stat?.isDirectory() ||
+			!sameIdentity(identity(stat), pending.stagingDirectory) ||
+			realPathIfPresent(scratch) !== scratch
+		) {
+			return;
+		}
+	} else if (!sameFolder(pending)) {
+		return;
+	}
+	if (sameLink(liveLink(path), pending.link)) {
 		unlinkSync(path);
+	}
+	if (pending.stagingDirectory) {
+		try {
+			rmdirSync(scratch);
+		} catch (error) {
+			if (
+				!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(
+					(error as NodeJS.ErrnoException).code ?? "",
+				)
+			) {
+				throw error;
+			}
+		}
 	}
 }
 
@@ -160,17 +190,31 @@ function publishLink(
 	if (!stat) {
 		throw new Error(`Skills folder disappeared: ${change.folder}`);
 	}
+	const privateState = realPathIfPresent(directory);
+	const parent = dirname(change.folder);
+	const scratchParent =
+		privateState && entry(privateState)?.dev === stat.dev
+			? privateState
+			: entry(parent)?.dev === stat.dev
+				? parent
+				: change.folder;
+	const scratch = join(scratchParent, `.shepherd-link-${randomUUID()}`);
+	const staged = join(scratch, change.name);
 	const pending: PendingLink = {
 		folder: change.folder,
 		folderIdentity: identity(stat),
 		name: change.name,
-		stage: `.shepherd-link-${randomUUID()}`,
-		target: change.target,
+		stage: staged,
 	};
 	saveJournal(directory, state, pending);
 	boundary?.("intent");
 
-	const staged = join(change.folder, pending.stage);
+	mkdirSync(scratch, { mode: 0o700 });
+	const scratchStat = folderEntry(scratch);
+	if (!scratchStat) {
+		throw new Error(`Staging directory disappeared: ${scratch}`);
+	}
+	pending.stagingDirectory = identity(scratchStat);
 	symlinkSync(change.target, staged);
 	boundary?.("stage");
 	const link = liveLink(staged);
@@ -181,25 +225,13 @@ function publishLink(
 	saveJournal(directory, state, pending);
 	boundary?.("prepared");
 
-	// A hard link publishes the staged symlink with its recorded inode, and fails
-	// rather than overwriting a path that appeared after preflight.
 	if (!sameFolder(pending)) {
 		throw new Error(
 			`Skills folder changed during reconciliation: ${pending.folder}`,
 		);
 	}
 	requireSameLink(staged, link);
-	if (process.platform === "darwin") {
-		// Darwin's link(2) follows symlinks. Rename retains the staged inode.
-		if (entry(change.path)) {
-			throw new Error(
-				`Skill path appeared during reconciliation: ${change.path}`,
-			);
-		}
-		renameSync(staged, change.path);
-	} else {
-		linkSync(staged, change.path);
-	}
+	publishSymlink(directory, staged, change.path);
 	boundary?.("published");
 	cleanStage(pending);
 	boundary?.("unstaged");
@@ -228,6 +260,7 @@ export function withLinkWriter<Result>(
 	});
 	try {
 		lock.exec("BEGIN IMMEDIATE");
+		waitForPublisher(directory);
 		let active = true;
 		try {
 			return run({
@@ -260,7 +293,7 @@ function reconcile(
 	const plan = inspectLinks(old, requests, options.mode);
 	if (plan.conflicts.length) {
 		throw new Error(
-			`Unmanaged paths block wanted skills:\n${plan.conflicts.join("\n")}`,
+			`Conflicting skill paths:\n${[...new Set(plan.conflicts)].join("\n")}`,
 		);
 	}
 	options.preflight?.(plan);
