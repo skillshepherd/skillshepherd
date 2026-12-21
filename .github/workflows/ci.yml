@@ -13,10 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+      - run: sudo apt-get update && sudo apt-get install -y git direnv
       - run: pip install pre-commit
-      - run: pre-commit run --all-files --show-diff-on-failure
-        env:
-          SKIP: no-commit-to-branch
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check

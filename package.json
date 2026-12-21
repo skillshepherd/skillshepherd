@@ -1,0 +1,29 @@
+{
+	"name": "skillshepherd",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"bin": {
+		"shepherd": "dist/cli.js"
+	},
+	"files": [
+		"dist"
+	],
+	"engines": {
+		"node": "24.x"
+	},
+	"packageManager": "pnpm@10.34.10",
+	"scripts": {
+		"build": "rm -rf dist && tsc",
+		"prepack": "pnpm build",
+		"format:check": "biome format src test package.json tsconfig.json",
+		"lint": "biome lint src test package.json tsconfig.json",
+		"test": "node --test \"test/**/*.test.mjs\"",
+		"check": "pnpm build && pnpm format:check && pnpm lint && pnpm test && SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.11",
+		"@types/node": "24.19.5",
+		"typescript": "5.9.3"
+	}
+}
