@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { inspect } from "node:util";
 import {
@@ -7,7 +7,7 @@ import {
 	loadProfile,
 	profilePath,
 } from "../config/index.ts";
-import { parseYaml, yamlMapping } from "../config/yaml.ts";
+import { parseYaml, readRegularText, yamlMapping } from "../config/yaml.ts";
 
 export type Skill = {
 	readonly name: string;
@@ -72,7 +72,7 @@ function inventoryOf(
 
 export function readSkill(skill: Skill): string {
 	const path = join(skill.path, "SKILL.md");
-	const text = readFileSync(path, "utf8");
+	const text = readRegularText(path);
 	const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(
 		text,
 	);

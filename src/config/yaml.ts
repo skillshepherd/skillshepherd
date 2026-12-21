@@ -28,11 +28,23 @@ export function parseYaml(text: string, origin: string): unknown {
 	}
 }
 
-export function readYaml(path: string, optional = false): unknown {
-	let file: number;
+export function readRegularText(path: string): string {
+	// A FIFO must not block opening while we check the file type.
+	const file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
 	try {
-		// A FIFO must not block opening while we check the file type.
-		file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		if (!fstatSync(file).isFile()) {
+			throw new Error(`${path}: expected a regular file`);
+		}
+		return readFileSync(file, "utf8");
+	} finally {
+		closeSync(file);
+	}
+}
+
+export function readYaml(path: string, optional = false): unknown {
+	let text: string;
+	try {
+		text = readRegularText(path);
 	} catch (error) {
 		if (
 			optional &&
@@ -42,15 +54,6 @@ export function readYaml(path: string, optional = false): unknown {
 			return undefined;
 		}
 		throw error;
-	}
-	let text: string;
-	try {
-		if (!fstatSync(file).isFile()) {
-			throw new Error(`${path}: expected a regular file`);
-		}
-		text = readFileSync(file, "utf8");
-	} finally {
-		closeSync(file);
 	}
 	return parseYaml(text, path);
 }

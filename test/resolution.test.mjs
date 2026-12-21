@@ -243,6 +243,36 @@ test("a looping SKILL.md symlink does not hide skills or break resolution", (t) 
 	);
 });
 
+test("a skill marker replaced by a FIFO fails promptly during resolution", (t) => {
+	const fixture = setup(t);
+	const marker = join(skill(fixture.source, "good"), "SKILL.md");
+	fixture.profile("daily", "skills: [good]");
+	const configModule = new URL("../src/config/index.ts", import.meta.url);
+	const skillsModule = new URL("../src/skills/index.ts", import.meta.url);
+	const result = fixture.run(
+		process.execPath,
+		[
+			"--input-type=module",
+			"--eval",
+			`import { execFileSync } from "node:child_process";
+				import { unlinkSync } from "node:fs";
+				import { loadConfig } from ${JSON.stringify(configModule.href)};
+				import { createResolver } from ${JSON.stringify(skillsModule.href)};
+				const resolver = createResolver(loadConfig());
+				const marker = ${JSON.stringify(marker)};
+				unlinkSync(marker);
+				execFileSync("mkfifo", [marker]);
+				resolver.resolveProfiles(["daily"]);`,
+		],
+		{ timeout: 2_000 },
+	);
+	assert.equal(result.status, 1, result.stderr);
+	assert.match(
+		result.stderr,
+		/Error: .*good\/SKILL\.md: expected a regular file/,
+	);
+});
+
 test("reports missing, ambiguous and conflicting skill references", (t) => {
 	const fixture = setup(t, "sources: {local: ~/source, other: ~/other}");
 	const other = join(fixture.home, "other");
