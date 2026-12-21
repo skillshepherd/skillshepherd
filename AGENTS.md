@@ -2,7 +2,9 @@
 
 ## Gate
 
-`SKIP=no-commit-to-branch pre-commit run --all-files`; CI runs the same as `check`. No code yet: the plan's first chunk replaces it with the pnpm gate.
+Use Node from `.node-version`, pnpm from `package.json`, Git, direnv and pre-commit. Install pre-commit with `python3 -m pip install pre-commit`, install the Git hook with `pre-commit install`, and install package dependencies with `pnpm install --frozen-lockfile`.
+
+Run `pnpm check`; CI runs the same as `check`. Run the CLI from source with `node src/cli.ts --help`.
 
 ## Domain words
 

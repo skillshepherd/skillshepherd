@@ -98,7 +98,7 @@ None.
 
 Gate for C01 on entry: `SKIP=no-commit-to-branch pre-commit run --all-files`. C01 also proves the replacement gate, `pnpm check`, which builds, checks formatting and lint, runs all tests and runs the existing pre-commit hooks with the branch check skipped. C02 onward use `pnpm check`. C01 supplies fixtures for suites runnable directly against the source CLI with `node --test`, and tests the built CLI in its smoke test. CI provisions Git and direnv so the tests run without skips.
 
-- [ ] C01 — The installable CLI builds and its smoke test runs through the replacement gate locally and under the existing CI `check` job.
+- [x] C01 — The installable CLI builds and its smoke test runs through the replacement gate locally and under the existing CI `check` job.
   - Accept: `pnpm check`
 - [ ] C02 — The resolver loads PRD config, discovers skills and computes a cycle-safe closure with actionable validation errors.
   - Accept: `node --test test/resolution.test.mjs`

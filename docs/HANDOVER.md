@@ -1,30 +1,34 @@
 # Handover
 
-Updated: 2026-12-16, PRD-001 grilled again
+Updated: 2026-12-21, plan 001 C01 (PR #7)
 
 ## Where we are
 
-[PRD-001](prd/001_skill-profiles.md), skill profiles globally and per project, is approved: merged in #2, then grilled again, adding R20–R24 and AC31–AC36. The [roadmap](ROADMAP.md), `AGENTS.md` and the [decision log](decisions.md) exist. No plan or code yet. `docs/documentation/` matches agentfiles main (5c98869). CI runs the gate as the `check` status, which `main` requires.
+[Plan 001](plans/001_skill-profiles.md) C01 shipped the installable CLI harness and the `pnpm check` gate, which CI runs as `check`. The resolver and link reconciler are next.
 
 ## Prove it
 
-Run: `SKIP=no-commit-to-branch pre-commit run --all-files`
-Expect: every hook `Passed` or `Skipped`.
+Run: `pnpm install --frozen-lockfile`, then `pnpm check`.
+Expect: build, formatting and lint pass, both tests pass, and the pre-commit hooks pass with the branch check skipped.
 
 ## Active chunk
 
-None.
+[Plan 001](plans/001_skill-profiles.md) C02.
 
 ## Next action
 
-`write-plan docs/prd/001_skill-profiles.md`.
+`execute-plan docs/plans/001_skill-profiles.md`
 
 ## Decisions not to reopen
 
-- What roadmap step 1 does: [PRD-001](prd/001_skill-profiles.md), approved by merging #2 and the PR of its second grill.
-- Usage tracking, ratings and edited-profile warnings are PRD-002, roadmap step 2; migrating agentfiles is step 3: [roadmap](ROADMAP.md).
+- [PRD-001](prd/001_skill-profiles.md) defines roadmap step 1.
+- [Plan 001](plans/001_skill-profiles.md#key-decisions) defines the Git worktree root as the project boundary.
+- The [decision log](decisions.md) records the XDG config and state locations.
+
+## Open questions
+
+None.
 
 ## Known issues
 
-- The gate is only the pre-commit hooks; the plan's first chunk adds the pnpm gate to it and to CI.
-- Not settled in PRD-001, so `write-plan` asks the owner: how a project's root is found (a project file in a repo's subfolder or above the git root) and where `prune` looks without a project file (AC30). Claude Code and Codex read project skills from the cwd up to the git root; OpenCode reads up to `/`.
+None.
