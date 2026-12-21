@@ -1,23 +1,23 @@
 # Handover
 
-Updated: 2026-12-21, plan 001 C01 (PR #7)
+Updated: 2026-12-21, plan 001 C03 review stop
 
 ## Where we are
 
-[Plan 001](plans/001_skill-profiles.md) C01 shipped the installable CLI harness and the `pnpm check` gate, which CI runs as `check`. The resolver and link reconciler are next.
+C01 shipped the CLI harness. [C02 PR #8](https://github.com/skillshepherd/skillshepherd/pull/8) is green. C03 stopped at the three-round review cap with two verified defects.
 
 ## Prove it
 
-Run: `pnpm install --frozen-lockfile`, then `pnpm check`.
-Expect: build, formatting and lint pass, both tests pass, and the pre-commit hooks pass with the branch check skipped.
+On the C03 branch, run `pnpm install --frozen-lockfile`, `pnpm check`, then `node --test test/links.test.mjs`.
+At `c4a2007`, the gate passed with 29 tests and the acceptance suite passed with 27; the review defects below were reproduced separately.
 
 ## Active chunk
 
-[Plan 001](plans/001_skill-profiles.md) C02.
+[Plan 001](plans/001_skill-profiles.md) C03, branch `feat/plan-001-c03-skill-profiles`.
 
 ## Next action
 
-`execute-plan docs/plans/001_skill-profiles.md`
+Respond on the handover PR, merge it, then run `execute-plan docs/plans/001_skill-profiles.md`.
 
 ## Decisions not to reopen
 
@@ -31,4 +31,6 @@ None.
 
 ## Known issues
 
-None.
+- F7: A killed writer can leave an unjournaled case-probe directory in a worktree.
+- F8: A case-only name change can remove a still-wanted managed link or report it as an unmanaged conflict.
+- C03's macOS-specific paths were simulated on Linux; the acceptance suite has not run on native macOS.
