@@ -1,19 +1,19 @@
 # Handover
 
-Updated: 2026-12-21, plan 001 C01 (PR #7)
+Updated: 2026-12-21, plan 001 C02 (PR #8)
 
 ## Where we are
 
-[Plan 001](plans/001_skill-profiles.md) C01 shipped the installable CLI harness and the `pnpm check` gate, which CI runs as `check`. The resolver and link reconciler are next.
+[Plan 001](plans/001_skill-profiles.md): C02 adds configuration loading, skill discovery and cycle-safe closure resolution.
 
 ## Prove it
 
-Run: `pnpm install --frozen-lockfile`, then `pnpm check`.
-Expect: build, formatting and lint pass, both tests pass, and the pre-commit hooks pass with the branch check skipped.
+Run: `pnpm install --frozen-lockfile`, `pnpm check`, then `node --test test/resolution.test.mjs`.
+Expect: the gate passes and the acceptance suite passes all 11 tests.
 
 ## Active chunk
 
-[Plan 001](plans/001_skill-profiles.md) C02.
+C03 (link reconciliation), then C04 after both are merged.
 
 ## Next action
 
@@ -23,7 +23,7 @@ Expect: build, formatting and lint pass, both tests pass, and the pre-commit hoo
 
 - [PRD-001](prd/001_skill-profiles.md) defines roadmap step 1.
 - [Plan 001](plans/001_skill-profiles.md#key-decisions) defines the Git worktree root as the project boundary.
-- The [decision log](decisions.md) records the XDG config and state locations.
+- The [decision log](decisions.md) records the XDG config and state locations and the implementation decisions.
 
 ## Open questions
 
