@@ -131,6 +131,41 @@ test("reports invalid YAML and config shapes with file and field names", (t) => 
 	assert.throws(() => fixture.resolver(), /requires\.yaml.*design.*strings/i);
 });
 
+test("profile listing ignores symlinks with names that cannot be profiles", (t) => {
+	const fixture = setup(t);
+	const daily = fixture.profile("daily", "skills: []");
+	const profiles = dirname(daily);
+	symlinkSync("notes.txt", join(profiles, "notes.txt"));
+	symlinkSync("Not-A-Slug.yaml", join(profiles, "Not-A-Slug.yaml"));
+	symlinkSync("daily.yaml", join(profiles, "daily-alias.yaml"));
+	const config = loadConfig(fixture.directory, fixture.home);
+	assert.deepEqual(listProfiles(config), ["daily", "daily-alias"]);
+	assert.deepEqual(loadProfile(config, "daily-alias"), []);
+});
+
+test("a FIFO at the project YAML path fails promptly with a file diagnostic", (t) => {
+	const fixture = setup(t);
+	const path = join(fixture.project, ".skillshepherd.yaml");
+	const fifo = fixture.run("mkfifo", [path]);
+	assert.equal(fifo.status, 0, fifo.stderr);
+	const configModule = new URL("../src/config/index.ts", import.meta.url);
+	const result = fixture.run(
+		process.execPath,
+		[
+			"--input-type=module",
+			"--eval",
+			`import { loadProjectProfiles } from ${JSON.stringify(configModule.href)};
+				loadProjectProfiles(process.cwd());`,
+		],
+		{ timeout: 2_000 },
+	);
+	assert.equal(result.status, 1, result.stderr);
+	assert.match(
+		result.stderr,
+		/Error: .*\.skillshepherd\.yaml: expected a regular file/,
+	);
+});
+
 test("rejects nested and equal source paths after resolving aliases", (t) => {
 	const fixture = setup(t);
 	mkdirSync(join(fixture.source, "inner"));
@@ -184,6 +219,27 @@ test("discovers visible nested skills, stopping at skill boundaries", (t) => {
 	assert.throws(
 		() => resolver.resolveSkill("embedded"),
 		/embedded.*not found/i,
+	);
+});
+
+test("a looping SKILL.md symlink does not hide skills or break resolution", (t) => {
+	const fixture = setup(t);
+	const good = join(fixture.source, "good");
+	const marker = write(
+		join(fixture.home, "skill.md"),
+		"---\nname: good\n---\n",
+	);
+	mkdirSync(good);
+	symlinkSync(marker, join(good, "SKILL.md"));
+	const child = skill(fixture.source, "unrelated/child");
+	symlinkSync("SKILL.md", join(dirname(child), "SKILL.md"));
+	fixture.profile("daily", "skills: [good]");
+
+	const resolver = fixture.resolver();
+	assert.deepEqual([...resolver.inventory.keys()].sort(), ["child", "good"]);
+	assert.deepEqual(
+		[...resolver.resolveProfiles(["daily"]).skills.keys()],
+		["good"],
 	);
 });
 

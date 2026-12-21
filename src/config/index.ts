@@ -121,19 +121,23 @@ export function loadConfig(
 export function listProfiles(config: Config): string[] {
 	const directory = join(config.directory, "profiles");
 	try {
-		return readdirSync(directory, { withFileTypes: true })
-			.filter(
-				(entry) =>
-					entry.isFile() ||
-					(entry.isSymbolicLink() &&
-						statSync(join(directory, entry.name), {
-							throwIfNoEntry: false,
-						})?.isFile()),
-			)
-			.filter((entry) => entry.name.endsWith(".yaml"))
-			.map((entry) => entry.name.slice(0, -".yaml".length))
-			.filter((name) => profileName.test(name))
-			.sort();
+		const profiles: string[] = [];
+		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+			const name = entry.name.slice(0, -".yaml".length);
+			if (!entry.name.endsWith(".yaml") || !profileName.test(name)) {
+				continue;
+			}
+			if (
+				entry.isFile() ||
+				(entry.isSymbolicLink() &&
+					statSync(join(directory, entry.name), {
+						throwIfNoEntry: false,
+					})?.isFile())
+			) {
+				profiles.push(name);
+			}
+		}
+		return profiles.sort();
 	} catch (error) {
 		if (isMissing(error)) {
 			return [];

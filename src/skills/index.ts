@@ -26,6 +26,20 @@ type Reference = {
 	origin: string;
 };
 
+function hasSkillMarker(path: string): boolean {
+	try {
+		return (
+			statSync(join(path, "SKILL.md"), { throwIfNoEntry: false })?.isFile() ??
+			false
+		);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+			return false;
+		}
+		throw error;
+	}
+}
+
 function inventoryOf(
 	sources: Config["sources"],
 ): ReadonlyMap<string, readonly Skill[]> {
@@ -33,9 +47,7 @@ function inventoryOf(
 	for (const [source, root] of sources) {
 		const directories = [root];
 		for (const path of directories) {
-			if (
-				statSync(join(path, "SKILL.md"), { throwIfNoEntry: false })?.isFile()
-			) {
+			if (hasSkillMarker(path)) {
 				const name = basename(path);
 				const skill = { name, source, path };
 				const candidates = inventory.get(name);

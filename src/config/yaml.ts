@@ -1,4 +1,11 @@
-import { lstatSync, readFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readFileSync,
+} from "node:fs";
 import { parseDocument } from "yaml";
 
 export function isMissing(error: unknown): boolean {
@@ -22,9 +29,10 @@ export function parseYaml(text: string, origin: string): unknown {
 }
 
 export function readYaml(path: string, optional = false): unknown {
-	let text: string;
+	let file: number;
 	try {
-		text = readFileSync(path, "utf8");
+		// A FIFO must not block opening while we check the file type.
+		file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
 	} catch (error) {
 		if (
 			optional &&
@@ -34,6 +42,15 @@ export function readYaml(path: string, optional = false): unknown {
 			return undefined;
 		}
 		throw error;
+	}
+	let text: string;
+	try {
+		if (!fstatSync(file).isFile()) {
+			throw new Error(`${path}: expected a regular file`);
+		}
+		text = readFileSync(file, "utf8");
+	} finally {
+		closeSync(file);
 	}
 	return parseYaml(text, path);
 }
