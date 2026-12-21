@@ -103,7 +103,7 @@ Gate for C01 on entry: `SKIP=no-commit-to-branch pre-commit run --all-files`. C0
 - [ ] C02 — The resolver loads PRD config, discovers skills and computes a cycle-safe closure with actionable validation errors.
   - Accept: `node --test test/resolution.test.mjs`
   - Depends: C01
-- [ ] C03 — The reconciler preserves unmanaged paths and converges after interruption or overlapping writers.
+- [x] C03 — The reconciler preserves unmanaged paths and converges after interruption or overlapping writers.
   - Accept: `node --test test/links.test.mjs`
   - Depends: C01
 - [ ] C04 — `base` replaces, re-applies and clears the global activation, including switching the source for one skill name.

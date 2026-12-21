@@ -1,0 +1,463 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import {
+	inspectLinks,
+	readLinkState,
+	withLinkWriter,
+} from "../src/links/index.ts";
+import { createFixture } from "./support/fixture.mjs";
+
+const linksModule = new URL("../src/links/index.ts", import.meta.url).href;
+
+function setup(t) {
+	const fixture = createFixture(t);
+	const root = realpathSync.native(fixture.root);
+	const project = realpathSync.native(fixture.project);
+	const home = realpathSync.native(fixture.home);
+	const { env } = fixture;
+	const state = join(env.XDG_STATE_HOME, "skillshepherd");
+	const first = join(project, ".claude", "skills");
+	const second = join(project, ".agents", "skills");
+	const one = join(root, "first", "demo");
+	const two = join(root, "second", "demo");
+	for (const source of [one, two]) {
+		mkdirSync(dirname(source));
+		mkdirSync(source, { mode: 0o555 });
+	}
+	const requests = (desired = []) => [
+		{ folder: first, desired: new Map(desired) },
+		{ folder: second, desired: new Map(desired) },
+	];
+	const reconcile = (desired = [], options) =>
+		withLinkWriter(state, (writer) =>
+			writer.reconcile(requests(desired), options),
+		);
+	return {
+		root,
+		project,
+		home,
+		state,
+		first,
+		second,
+		one,
+		two,
+		requests,
+		reconcile,
+	};
+}
+
+function missing(path) {
+	assert.throws(() => lstatSync(path), { code: "ENOENT" });
+}
+
+function identity(path) {
+	const { ino, dev, ctimeNs, birthtimeNs } = lstatSync(path, { bigint: true });
+	return { ino, dev, ctimeNs, birthtimeNs };
+}
+
+function child(t, state, folder, desire, barrier, options = {}) {
+	const processArgs = JSON.stringify({
+		state,
+		folder,
+		desire,
+		barrier,
+		options,
+	});
+	const source = `
+		import { withLinkWriter } from ${JSON.stringify(linksModule)};
+		import { readSync, writeSync } from "node:fs";
+		const { state, folder, desire, barrier, options } = JSON.parse(process.argv[1]);
+		writeSync(1, "ready\\n");
+		withLinkWriter(state, writer => {
+			writeSync(1, "entered\\n");
+			writer.reconcile([{ folder, desired: new Map(desire) }], options);
+		}, point => {
+			if (point === barrier) {
+				writeSync(1, "paused\\n");
+				readSync(0, Buffer.alloc(1));
+			}
+		});
+		writeSync(1, "done\\n");
+	`;
+	const process = spawn(globalThis.process.execPath, [
+		"--input-type=module",
+		"-e",
+		source,
+		processArgs,
+	]);
+	t.after(() => process.kill("SIGKILL"));
+	const exited = once(process, "close");
+	const lines = createInterface({ input: process.stdout })[
+		Symbol.asyncIterator
+	]();
+	let stderr = "";
+	process.stderr.setEncoding("utf8").on("data", (chunk) => {
+		stderr += chunk;
+	});
+	return {
+		async line(expected) {
+			assert.equal((await lines.next()).value, expected, stderr);
+		},
+		async kill() {
+			assert.equal(process.kill("SIGKILL"), true);
+			assert.deepEqual(await exited, [null, "SIGKILL"]);
+		},
+		resume() {
+			process.stdin.end("x");
+		},
+		async success() {
+			assert.deepEqual(await exited, [0, null], stderr);
+		},
+	};
+}
+
+test("preflights both skills folders and all conflicts before changing either", (t) => {
+	const f = setup(t);
+	const wanted = [["demo", f.one]];
+	mkdirSync(f.second, { recursive: true });
+	const occupied = join(f.second, "demo");
+	mkdirSync(occupied);
+	assert.throws(
+		() => f.reconcile(wanted),
+		(error) => error.message.includes(occupied),
+	);
+	missing(f.first);
+	assert.equal(lstatSync(occupied).isDirectory(), true);
+
+	rmSync(occupied, { recursive: true });
+	rmSync(f.second, { recursive: true });
+	symlinkSync(f.root, f.second);
+	assert.throws(
+		() => f.reconcile(wanted),
+		(error) => error.message.includes(f.second),
+	);
+	missing(f.first);
+	unlinkSync(f.second);
+
+	const failure = new Error("tracked path");
+	assert.throws(
+		() =>
+			f.reconcile(wanted, {
+				preflight(plan) {
+					assert.deepEqual(
+						plan.changes.map(({ path }) => path),
+						[join(f.first, "demo"), join(f.second, "demo")],
+					);
+					throw failure;
+				},
+			}),
+		failure,
+	);
+	missing(f.first);
+	missing(f.second);
+});
+
+test("adopts exact wanted links and preserves unrelated files, folders and dangling links", (t) => {
+	const f = setup(t);
+	mkdirSync(f.first, { recursive: true });
+	const path = join(f.first, "demo");
+	const relativeTarget = relative(f.first, f.one);
+	symlinkSync(relativeTarget, path);
+	const adopted = identity(path);
+	const file = join(f.first, "file");
+	const directory = join(f.first, "directory");
+	const dangling = join(f.first, "dangling");
+	writeFileSync(file, "existing");
+	mkdirSync(directory);
+	symlinkSync("absent", dangling);
+
+	f.reconcile([["demo", f.one]]);
+	assert.deepEqual(identity(path), adopted);
+	assert.equal(readlinkSync(path), relativeTarget);
+	assert.equal(readlinkSync(join(f.second, "demo")), f.one);
+	f.reconcile([["demo", f.one]]);
+	assert.deepEqual(identity(path), adopted);
+
+	f.reconcile([]);
+	missing(path);
+	missing(join(f.second, "demo"));
+	assert.equal(readFileSync(file, "utf8"), "existing");
+	assert.equal(lstatSync(directory).isDirectory(), true);
+	assert.equal(readlinkSync(dangling), "absent");
+});
+
+test("a replacement is unmanaged even if its raw target matches the old record", (t) => {
+	const f = setup(t);
+	f.reconcile([["demo", f.one]]);
+	const path = join(f.first, "demo");
+	renameSync(path, join(f.first, "moved-by-owner"));
+	symlinkSync(f.one, path);
+	const replacement = identity(path);
+	f.reconcile([]);
+	assert.deepEqual(identity(path), replacement);
+	assert.equal(readlinkSync(join(f.first, "moved-by-owner")), f.one);
+	missing(join(f.second, "demo"));
+
+	assert.throws(
+		() => f.reconcile([["demo", f.two]]),
+		(error) => error.message.includes(path),
+	);
+	missing(join(f.second, "demo"));
+	f.reconcile([["demo", f.one]]);
+	assert.deepEqual(identity(path), replacement);
+	f.reconcile([]);
+	missing(path);
+});
+
+test("a dangling or differently resolving symlink at a wanted path blocks both folders", (t) => {
+	const f = setup(t);
+	mkdirSync(f.second, { recursive: true });
+	const path = join(f.second, "demo");
+	symlinkSync("absent", path);
+	assert.throws(
+		() => f.reconcile([["demo", f.one]]),
+		(error) => error.message.includes(path),
+	);
+	assert.equal(readlinkSync(path), "absent");
+	missing(f.first);
+
+	unlinkSync(path);
+	symlinkSync(f.two, join(dirname(f.one), "alias"));
+	symlinkSync(`${dirname(f.one)}/alias/../demo`, path);
+	assert.equal(realpathSync.native(path), f.two);
+	assert.throws(
+		() => f.reconcile([["demo", f.one]]),
+		(error) => error.message.includes(path),
+	);
+	assert.equal(realpathSync.native(path), f.two);
+	missing(f.first);
+});
+
+test("a path that appears after preflight is not overwritten", (t) => {
+	const f = setup(t);
+	const path = join(f.first, "demo");
+	assert.throws(
+		() =>
+			withLinkWriter(
+				f.state,
+				(writer) => {
+					writer.reconcile(f.requests([["demo", f.one]]));
+				},
+				(point) => {
+					if (point === "prepared") {
+						writeFileSync(path, "appeared after preflight");
+					}
+				},
+			),
+		(error) => error.message.includes(path),
+	);
+	assert.equal(readFileSync(path, "utf8"), "appeared after preflight");
+	missing(f.second);
+	f.reconcile([]);
+	assert.deepEqual(readdirSync(f.first), ["demo"]);
+});
+
+test("inspection reports drift without writes; prune never creates links", (t) => {
+	const f = setup(t);
+	f.reconcile([
+		["old", f.one],
+		["demo", f.one],
+	]);
+	const missingPath = join(f.first, "demo");
+	unlinkSync(missingPath);
+	const wanted = [["demo", f.one]];
+	const state = readLinkState(f.state);
+	const plan = inspectLinks(state, f.requests(wanted));
+	assert.deepEqual(
+		plan.changes.map(({ action, path }) => [action, path]),
+		[
+			["create", missingPath],
+			["remove", join(f.first, "old")],
+			["remove", join(f.second, "old")],
+		],
+	);
+	assert.deepEqual(readLinkState(f.state), state);
+	assert.equal(readlinkSync(join(f.first, "old")), f.one);
+	f.reconcile(wanted, { mode: "prune" });
+	missing(missingPath);
+	missing(join(f.first, "old"));
+	missing(join(f.second, "old"));
+	assert.equal(readlinkSync(join(f.second, "demo")), f.one);
+});
+
+test("a repeated apply does not rewrite the ownership record", (t) => {
+	const f = setup(t);
+	f.reconcile([["z", f.one]]);
+	f.reconcile([
+		["z", f.one],
+		["a", f.two],
+	]);
+	const record = join(f.state, "links.json");
+	const before = identity(record);
+	f.reconcile([
+		["a", f.two],
+		["z", f.one],
+	]);
+	assert.deepEqual(identity(record), before);
+});
+
+test("records use actual paths, isolate worktrees and forget vanished folders", (t) => {
+	const f = setup(t);
+	const alias = join(f.root, "alias");
+	symlinkSync(f.project, alias);
+	const sibling = join(f.home, ".claude", "skills");
+	const desired = new Map([["demo", f.one]]);
+	withLinkWriter(f.state, (writer) =>
+		writer.reconcile([
+			{ folder: join(alias, ".claude", "skills"), desired },
+			{ folder: sibling, desired },
+		]),
+	);
+	assert.deepEqual([...readLinkState(f.state).folders.keys()].sort(), [
+		sibling,
+		f.first,
+	]);
+
+	const moved = join(f.root, "moved");
+	renameSync(f.project, moved);
+	const movedFolder = join(moved, ".claude", "skills");
+	const path = join(movedFolder, "demo");
+	const before = identity(path);
+	withLinkWriter(f.state, (writer) =>
+		writer.reconcile([{ folder: movedFolder, desired }]),
+	);
+	assert.deepEqual(identity(path), before);
+	assert.deepEqual([...readLinkState(f.state).folders.keys()].sort(), [
+		sibling,
+		movedFolder,
+	]);
+	assert.equal(readlinkSync(join(sibling, "demo")), f.one);
+});
+
+for (const point of [
+	"intent",
+	"stage",
+	"prepared",
+	"published",
+	"unstaged",
+	"committed",
+]) {
+	test(`a writer killed at ${point} converges without relinking completed paths`, {
+		timeout: 15_000,
+	}, async (t) => {
+		const f = setup(t);
+		const wanted = [["demo", f.one]];
+		const worker = child(t, f.state, f.first, wanted, point, {
+			baseProfiles: ["chosen"],
+		});
+		await worker.line("ready");
+		await worker.line("entered");
+		await worker.line("paused");
+		await worker.kill();
+
+		assert.deepEqual(readLinkState(f.state).baseProfiles, ["chosen"]);
+		const path = join(f.first, "demo");
+		const published = ["published", "unstaged", "committed"].includes(point);
+		const prior = published ? identity(path).birthtimeNs : undefined;
+		f.reconcile(wanted);
+		if (published) {
+			assert.equal(identity(path).birthtimeNs, prior);
+		}
+		assert.deepEqual(readdirSync(f.first), ["demo"]);
+		assert.equal(readlinkSync(path), f.one);
+		const stable = identity(path);
+		f.reconcile(wanted);
+		assert.deepEqual(identity(path), stable);
+		f.reconcile([]);
+		missing(path);
+	});
+}
+
+test("a killed removal does not delete a replacement when the next writer runs", {
+	timeout: 15_000,
+}, async (t) => {
+	const f = setup(t);
+	f.reconcile([["demo", f.one]]);
+	const worker = child(t, f.state, f.first, [], "removed");
+	await worker.line("ready");
+	await worker.line("entered");
+	await worker.line("paused");
+	await worker.kill();
+	const path = join(f.first, "demo");
+	missing(path);
+	writeFileSync(path, "replacement");
+	f.reconcile([]);
+	assert.equal(readFileSync(path, "utf8"), "replacement");
+	missing(join(f.second, "demo"));
+});
+
+test("a published link is recovered as owned even when the next writer wants another target", {
+	timeout: 15_000,
+}, async (t) => {
+	const f = setup(t);
+	const worker = child(t, f.state, f.first, [["demo", f.one]], "published");
+	await worker.line("ready");
+	await worker.line("entered");
+	await worker.line("paused");
+	assert.equal(
+		readLinkState(f.state).folders.get(f.first).get("demo").target,
+		f.one,
+	);
+	await worker.kill();
+	f.reconcile([["demo", f.two]]);
+	assert.deepEqual(readdirSync(f.first), ["demo"]);
+	assert.equal(readlinkSync(join(f.first, "demo")), f.two);
+});
+
+for (const interrupted of [false, true]) {
+	test(`overlapping writers reload ownership across scopes after a ${interrupted ? "killed" : "completed"} writer`, {
+		timeout: 15_000,
+	}, async (t) => {
+		const f = setup(t);
+		const writer = child(t, f.state, f.first, [["demo", f.one]], "published");
+		await writer.line("ready");
+		await writer.line("entered");
+		await writer.line("paused");
+		const follower = child(t, f.state, f.first, [["demo", f.two]]);
+		const otherFolder = join(f.home, ".agents", "skills");
+		const other = child(t, f.state, otherFolder, [["demo", f.one]]);
+		await follower.line("ready");
+		await other.line("ready");
+		const probe = new DatabaseSync(join(f.state, "writer.sqlite"));
+		try {
+			assert.throws(() => probe.exec("BEGIN IMMEDIATE"), /database is locked/);
+		} finally {
+			probe.close();
+		}
+		missing(dirname(otherFolder));
+		if (interrupted) {
+			await writer.kill();
+		} else {
+			writer.resume();
+			await writer.line("done");
+			await writer.success();
+		}
+		for (const worker of [follower, other]) {
+			await worker.line("entered");
+			await worker.line("done");
+			await worker.success();
+		}
+		assert.equal(readlinkSync(join(f.first, "demo")), f.two);
+		assert.equal(readlinkSync(join(otherFolder, "demo")), f.one);
+		assert.deepEqual(readdirSync(f.first), ["demo"]);
+		assert.equal(readLinkState(f.state).folders.size, 2);
+	});
+}
