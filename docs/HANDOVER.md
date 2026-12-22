@@ -1,10 +1,10 @@
 # Handover
 
-Updated: 2026-12-21, plan 001 C03 review stop
+Updated: 2026-12-22, plan 001 C03 review stop
 
 ## Where we are
 
-C01 shipped the CLI harness. [C02 PR #8](https://github.com/skillshepherd/skillshepherd/pull/8) is green. C03 stopped at the three-round review cap with two verified defects.
+C01 shipped the CLI harness. [C02 (PR #8)](https://github.com/skillshepherd/skillshepherd/pull/8) merged with configuration loading, skill discovery and cycle-safe closure resolution. C03 stopped at the three-round review cap with two verified defects.
 
 ## Prove it
 
@@ -17,13 +17,13 @@ At `c4a2007`, the gate passed with 29 tests and the acceptance suite passed with
 
 ## Next action
 
-Respond on the handover PR, merge it, then run `execute-plan docs/plans/001_skill-profiles.md`.
+The [owner approved fixing F7 and F8](https://github.com/skillshepherd/skillshepherd/pull/9#issuecomment-7948746663). After this handover merges, run `execute-plan docs/plans/001_skill-profiles.md` to resume C03.
 
 ## Decisions not to reopen
 
 - [PRD-001](prd/001_skill-profiles.md) defines roadmap step 1.
 - [Plan 001](plans/001_skill-profiles.md#key-decisions) defines the Git worktree root as the project boundary.
-- The [decision log](decisions.md) records the XDG config and state locations.
+- The [decision log](decisions.md) records the XDG config and state locations and the implementation decisions.
 
 ## Open questions
 
