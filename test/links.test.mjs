@@ -383,18 +383,18 @@ test("a macOS writer waits for an inherited publisher descriptor before reconcil
 
 test("preflight reports case-equivalent wanted names before creating skills folders", (t) => {
 	const f = setup(t);
-	const mkdir = fs.mkdirSync;
+	const link = fs.linkSync;
 	let caseInsensitiveLookups = 0;
-	t.mock.method(fs, "mkdirSync", (path, options) => {
+	t.mock.method(fs, "linkSync", (source, path) => {
 		if (basename(dirname(path)).startsWith(".shepherd-case-")) {
 			caseInsensitiveLookups++;
-			return mkdir(join(dirname(path), basename(path).toLowerCase()), options);
+			return link(source, join(dirname(path), basename(path).toLowerCase()));
 		}
-		return mkdir(path, options);
+		return link(source, path);
 	});
-	const rmdir = fs.rmdirSync;
-	t.mock.method(fs, "rmdirSync", (path) =>
-		rmdir(
+	const unlink = fs.unlinkSync;
+	t.mock.method(fs, "unlinkSync", (path) =>
+		unlink(
 			basename(dirname(path)).startsWith(".shepherd-case-")
 				? join(dirname(path), basename(path).toLowerCase())
 				: path,
@@ -450,22 +450,16 @@ test("distinct case variants can coexist on a destination that supports them", (
 	}
 });
 
-test("a writer killed during a case probe leaves no probe after retry", (t) => {
-	const f = setup(t);
-	assert.equal(f.run("git", ["init", "-q"]).status, 0);
-	const wanted = [
-		["Demo", f.one],
-		["demo", f.two],
-	];
+function killDuringCaseProbe(f, wanted) {
 	const source = `
 		import fs from "node:fs";
 		import { basename, dirname } from "node:path";
 		import { syncBuiltinESMExports } from "node:module";
 		import { withLinkWriter } from ${JSON.stringify(linksModule)};
 		const [state, folder, desire] = process.argv.slice(1);
-		const mkdir = fs.mkdirSync;
-		fs.mkdirSync = (path, options) => {
-			const result = mkdir(path, options);
+		const link = fs.linkSync;
+		fs.linkSync = (source, path) => {
+			const result = link(source, path);
 			if (basename(dirname(path)).startsWith(".shepherd-case-")) {
 				process.kill(process.pid, "SIGKILL");
 			}
@@ -486,7 +480,16 @@ test("a writer killed during a case probe leaves no probe after retry", (t) => {
 	]);
 	assert.equal(killed.signal, "SIGKILL", killed.stderr);
 	missing(f.first);
+}
 
+test("a writer killed during a case probe leaves no probe after retry", (t) => {
+	const f = setup(t);
+	assert.equal(f.run("git", ["init", "-q"]).status, 0);
+	const wanted = [
+		["Demo", f.one],
+		["demo", f.two],
+	];
+	killDuringCaseProbe(f, wanted);
 	if (lstatSync(join(f.project, ".GIT"), { throwIfNoEntry: false })) {
 		assert.throws(() => f.reconcile(wanted), /Conflicting skill paths/);
 	} else {
@@ -501,6 +504,33 @@ test("a writer killed during a case probe leaves no probe after retry", (t) => {
 		[],
 	);
 });
+
+for (const kind of ["directory", "file"]) {
+	test(`probe recovery preserves a replacement ${kind} at a probe entry`, (t) => {
+		const f = setup(t);
+		const wanted = [
+			["Demo", f.one],
+			["demo", f.two],
+		];
+		killDuringCaseProbe(f, wanted);
+		const probes = readdirSync(f.project).filter((name) =>
+			name.startsWith(".shepherd-case-"),
+		);
+		assert.equal(probes.length, 1);
+		const path = join(f.project, probes[0], "Demo");
+		renameSync(path, join(f.root, "moved-probe-entry"));
+		if (kind === "directory") {
+			mkdirSync(path);
+		} else {
+			writeFileSync(path, "", { mode: 0 });
+		}
+		const replacement = identity(path);
+
+		f.reconcile([]);
+		assert.deepEqual(identity(path), replacement);
+		assert.deepEqual(readdirSync(dirname(path)), ["Demo"]);
+	});
+}
 
 for (const switchTarget of [false, true]) {
 	test(`a case-only alias ${switchTarget ? "can change the target" : "keeps the existing link"}`, (t) => {
@@ -560,6 +590,56 @@ for (const switchTarget of [false, true]) {
 			f.reconcile([]);
 			missing(path);
 			assert.equal(readLinkState(f.state).folders.size, 0);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+
+	test(`a Unicode alias ${switchTarget ? "can change the target" : "keeps the existing link"} beside a distinct name with the same uppercase key`, (t) => {
+		const f = setup(t);
+		f.reconcile([["demoI", f.one]]);
+		const occupied = join(f.first, "demoı");
+		mkdirSync(occupied);
+		const original = identity(join(f.first, "demoI"));
+		const directory = identity(occupied);
+		const stat = fs.lstatSync;
+		function lookup(path) {
+			if (
+				[f.first, f.second].includes(dirname(path)) &&
+				["demoI", "demoi"].includes(basename(path)) &&
+				!stat(path, { throwIfNoEntry: false })
+			) {
+				const name = basename(path) === "demoI" ? "demoi" : "demoI";
+				return join(dirname(path), name);
+			}
+			return path;
+		}
+		const readlink = fs.readlinkSync;
+		const realpath = fs.realpathSync.native;
+		const unlink = fs.unlinkSync;
+		t.mock.method(fs, "lstatSync", (path, options) =>
+			stat(lookup(path), options),
+		);
+		t.mock.method(fs, "readlinkSync", (path) => readlink(lookup(path)));
+		t.mock.method(fs.realpathSync, "native", (path) => realpath(lookup(path)));
+		t.mock.method(fs, "unlinkSync", (path) => unlink(lookup(path)));
+		try {
+			syncBuiltinESMExports();
+			const target = switchTarget ? f.two : f.one;
+			const wanted = [["demoi", target]];
+			f.reconcile(wanted);
+			const path = join(f.first, "demoi");
+			assert.equal(readlinkSync(path), target);
+			if (!switchTarget) {
+				assert.deepEqual(identity(path), original);
+			}
+			const plan = inspectLinks(readLinkState(f.state), f.requests(wanted));
+			assert.deepEqual(plan.conflicts, []);
+			assert.deepEqual(plan.changes, []);
+			f.reconcile([]);
+			missing(path);
+			assert.deepEqual(identity(occupied), directory);
 		} finally {
 			t.mock.restoreAll();
 			syncBuiltinESMExports();
