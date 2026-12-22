@@ -1,21 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { caseConflicts } from "./case-conflicts.ts";
+import {
+	caseConflicts,
+	liveAliases,
+	recoverCaseProbe,
+} from "./case-conflicts.ts";
 import {
 	actualFolder,
 	assertLinkName,
 	assertTarget,
 	entry,
 	folderEntry,
-	type Identity,
 	identity,
 	type LinkIdentity,
 	liveLink,
 	pointsTo,
 	realPathIfPresent,
-	sameIdentity,
+	removeEmpty,
+	sameDirectory,
 	sameLink,
 } from "./filesystem.ts";
 import { publishSymlink, waitForPublisher } from "./publication.ts";
@@ -79,67 +83,69 @@ export function inspectLinks(
 		const current = new Map<string, LinkIdentity>();
 		managed.set(folder, current);
 		const recorded = state.folders.get(folder);
-		const names = new Set([
+		const requestedNames = new Set([
 			...(recorded?.keys() ?? []),
 			...request.desired.keys(),
 		]);
-		for (const name of [...names].sort()) {
+		for (const name of requestedNames) {
 			assertLinkName(name);
+		}
+		const aliases = liveAliases(folder, requestedNames);
+		for (const [name, previous] of recorded ?? []) {
+			const spelling = aliases.get(name) ?? name;
+			const live = liveLink(join(folder, spelling));
+			if (live && sameLink(live, previous)) {
+				current.set(spelling, live);
+			}
+		}
+		const desired = new Map<string, { name: string; target: string }>();
+		for (const [name, target] of request.desired) {
+			assertTarget(target);
+			const spelling = aliases.get(name) ?? name;
+			const earlier = desired.get(spelling);
+			if (earlier) {
+				conflicts.push(join(folder, earlier.name), join(folder, name));
+			} else {
+				desired.set(spelling, { name, target });
+			}
+		}
+		const names = new Set([...current.keys(), ...desired.keys()]);
+		for (const name of [...names].sort()) {
 			const path = join(folder, name);
 			const location = { folder, name, path };
-			const wanted = request.desired.get(name);
-			if (wanted !== undefined) {
-				assertTarget(wanted);
-			}
-			const previous = recorded?.get(name);
-			const live = liveLink(path);
-			const owned =
-				live && previous && sameLink(live, previous) ? live : undefined;
-			const matches =
-				wanted !== undefined && live && pointsTo(path, live, wanted);
+			const wanted = desired.get(name);
+			const owned = current.get(name);
+			const live = owned ?? liveLink(path);
+			const matches = wanted && live && pointsTo(path, live, wanted.target);
 			if (owned) {
-				current.set(name, owned);
 				if (!matches) {
 					changes.push({ ...location, action: "remove", link: owned });
-					if (wanted !== undefined && mode === "apply") {
-						changes.push({ ...location, action: "create", target: wanted });
+					if (wanted && mode === "apply") {
+						changes.push({
+							folder,
+							name: wanted.name,
+							path: join(folder, wanted.name),
+							action: "create",
+							target: wanted.target,
+						});
 					}
 				}
-			} else if (wanted !== undefined) {
+			} else if (wanted) {
 				if (matches && live) {
 					changes.push({ ...location, action: "adopt", link: live });
 				} else if (entry(path)) {
 					conflicts.push(path);
 				} else if (mode === "apply") {
-					changes.push({ ...location, action: "create", target: wanted });
+					changes.push({
+						...location,
+						action: "create",
+						target: wanted.target,
+					});
 				}
 			}
 		}
 	}
 	return { changes, conflicts, managed };
-}
-
-function sameDirectory(path: string, recorded: Identity) {
-	const stat = entry(path);
-	return (
-		stat?.isDirectory() &&
-		sameIdentity(identity(stat), recorded) &&
-		realPathIfPresent(path) === path
-	);
-}
-
-function removeEmpty(path: string) {
-	try {
-		rmdirSync(path);
-	} catch (error) {
-		if (
-			!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(
-				(error as NodeJS.ErrnoException).code ?? "",
-			)
-		) {
-			throw error;
-		}
-	}
 }
 
 function cleanStage(pending: PendingLink) {
@@ -278,6 +284,7 @@ export function withLinkWriter<Result>(
 	try {
 		lock.exec("BEGIN IMMEDIATE");
 		waitForPublisher(directory);
+		recoverCaseProbe(directory);
 		let active = true;
 		try {
 			return run({
@@ -311,7 +318,7 @@ function reconcile(
 	const conflicts = plan.conflicts.length
 		? plan.conflicts
 		: requests.flatMap(({ folder, desired }) =>
-				caseConflicts(actualFolder(folder), desired.keys()),
+				caseConflicts(directory, actualFolder(folder), desired.keys()),
 			);
 	if (conflicts.length) {
 		throw new Error(

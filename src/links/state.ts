@@ -27,11 +27,19 @@ export type PendingLink = {
 	link?: LinkIdentity;
 };
 
+export type PendingProbe = {
+	path: string;
+	parentIdentity: Identity;
+	probeIdentity?: Identity;
+	names: string[];
+};
+
 type Journal = {
 	version: 1;
 	baseProfiles: readonly string[];
 	folders: [string, [string, LinkIdentity][]][];
 	pending?: PendingLink;
+	probe?: PendingProbe;
 };
 
 export function linkStateDirectory(home = homedir(), env = process.env) {
@@ -84,8 +92,16 @@ export function saveJournal(
 	state: LinkState,
 	pending?: PendingLink,
 ) {
+	writeJournal(directory, journalFor(state, pending));
+}
+
+export function saveProbe(directory: string, probe?: PendingProbe) {
+	writeJournal(directory, { ...loadJournal(directory), probe });
+}
+
+function writeJournal(directory: string, journal: Journal) {
 	const temporary = join(directory, "links.json.next");
-	writeFileSync(temporary, `${JSON.stringify(journalFor(state, pending))}\n`, {
+	writeFileSync(temporary, `${JSON.stringify(journal)}\n`, {
 		mode: 0o600,
 	});
 	renameSync(temporary, join(directory, "links.json"));

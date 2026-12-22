@@ -450,6 +450,123 @@ test("distinct case variants can coexist on a destination that supports them", (
 	}
 });
 
+test("a writer killed during a case probe leaves no probe after retry", (t) => {
+	const f = setup(t);
+	assert.equal(f.run("git", ["init", "-q"]).status, 0);
+	const wanted = [
+		["Demo", f.one],
+		["demo", f.two],
+	];
+	const source = `
+		import fs from "node:fs";
+		import { basename, dirname } from "node:path";
+		import { syncBuiltinESMExports } from "node:module";
+		import { withLinkWriter } from ${JSON.stringify(linksModule)};
+		const [state, folder, desire] = process.argv.slice(1);
+		const mkdir = fs.mkdirSync;
+		fs.mkdirSync = (path, options) => {
+			const result = mkdir(path, options);
+			if (basename(dirname(path)).startsWith(".shepherd-case-")) {
+				process.kill(process.pid, "SIGKILL");
+			}
+			return result;
+		};
+		syncBuiltinESMExports();
+		withLinkWriter(state, writer => writer.reconcile([
+			{ folder, desired: new Map(JSON.parse(desire)) },
+		]));
+	`;
+	const killed = f.run(process.execPath, [
+		"--input-type=module",
+		"-e",
+		source,
+		f.state,
+		f.first,
+		JSON.stringify(wanted),
+	]);
+	assert.equal(killed.signal, "SIGKILL", killed.stderr);
+	missing(f.first);
+
+	if (lstatSync(join(f.project, ".GIT"), { throwIfNoEntry: false })) {
+		assert.throws(() => f.reconcile(wanted), /Conflicting skill paths/);
+	} else {
+		f.reconcile(wanted);
+	}
+	f.reconcile([]);
+	const clean = f.run("git", ["clean", "-nd"]);
+	assert.equal(clean.status, 0, clean.stderr);
+	assert.doesNotMatch(clean.stdout, /\.shepherd-case-/);
+	assert.deepEqual(
+		readdirSync(f.project).filter((name) => name.startsWith(".shepherd-case-")),
+		[],
+	);
+});
+
+for (const switchTarget of [false, true]) {
+	test(`a case-only alias ${switchTarget ? "can change the target" : "keeps the existing link"}`, (t) => {
+		const f = setup(t);
+		f.reconcile([["demo", f.one]]);
+		const original = identity(join(f.first, "demo"));
+		const stat = fs.lstatSync;
+		function lookup(path) {
+			if (
+				[f.first, f.second].includes(dirname(path)) &&
+				["Demo", "demo"].includes(basename(path)) &&
+				!stat(path, { throwIfNoEntry: false })
+			) {
+				const name = basename(path) === "Demo" ? "demo" : "Demo";
+				return join(dirname(path), name);
+			}
+			return path;
+		}
+		const readlink = fs.readlinkSync;
+		const realpath = fs.realpathSync.native;
+		const unlink = fs.unlinkSync;
+		t.mock.method(fs, "lstatSync", (path, options) =>
+			stat(lookup(path), options),
+		);
+		t.mock.method(fs, "readlinkSync", (path) => readlink(lookup(path)));
+		t.mock.method(fs.realpathSync, "native", (path) => realpath(lookup(path)));
+		t.mock.method(fs, "unlinkSync", (path) => unlink(lookup(path)));
+		try {
+			syncBuiltinESMExports();
+			const target = switchTarget ? f.two : f.one;
+			const wanted = [["Demo", target]];
+			f.reconcile(wanted);
+			const path = join(f.first, "Demo");
+			assert.equal(readlinkSync(path), target);
+			if (!switchTarget) {
+				assert.deepEqual(identity(path), original);
+			}
+			const stable = identity(path);
+			const state = readLinkState(f.state);
+			const plan = inspectLinks(state, f.requests(wanted));
+			assert.deepEqual(plan.conflicts, []);
+			assert.deepEqual(plan.changes, []);
+			assert.equal(state.folders.get(f.first).size, 1);
+			f.reconcile(wanted);
+			assert.deepEqual(identity(path), stable);
+			// A writer interrupted after adopting the alias may have recorded
+			// both spellings of the same entry.
+			const journalPath = join(f.state, "links.json");
+			const journal = JSON.parse(readFileSync(journalPath, "utf8"));
+			const [, links] = journal.folders.find(([folder]) => folder === f.first);
+			const [[name, link]] = links;
+			links.push([name === "Demo" ? "demo" : "Demo", link]);
+			writeFileSync(journalPath, JSON.stringify(journal));
+			f.reconcile(wanted);
+			assert.deepEqual(identity(path), stable);
+			assert.equal(readLinkState(f.state).folders.get(f.first).size, 1);
+			f.reconcile([]);
+			missing(path);
+			assert.equal(readLinkState(f.state).folders.size, 0);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
 function withoutSameDeviceState(t, state, run) {
 	const stat = fs.lstatSync;
 	t.mock.method(fs, "lstatSync", (path, options) => {

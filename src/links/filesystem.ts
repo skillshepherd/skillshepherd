@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, rmdirSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export type Identity = { device: string; inode: string };
@@ -19,6 +19,33 @@ export function identity(
 
 export function sameIdentity(actual: Identity | undefined, recorded: Identity) {
 	return actual?.device === recorded.device && actual.inode === recorded.inode;
+}
+
+export function sameDirectory(path: string, recorded: Identity) {
+	const stat = entry(path);
+	return (
+		stat?.isDirectory() &&
+		sameIdentity(identity(stat), recorded) &&
+		realPathIfPresent(path) === path
+	);
+}
+
+export function removeEmpty(path: string) {
+	try {
+		rmdirSync(path);
+	} catch (error) {
+		if (
+			!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(
+				(error as NodeJS.ErrnoException).code ?? "",
+			)
+		) {
+			throw error;
+		}
+	}
+}
+
+export function caseKey(name: string) {
+	return name.normalize("NFD").toUpperCase();
 }
 
 export function liveLink(path: string): LinkIdentity | undefined {
