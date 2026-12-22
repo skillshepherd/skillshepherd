@@ -100,7 +100,7 @@ Gate for C01 on entry: `SKIP=no-commit-to-branch pre-commit run --all-files`. C0
 
 - [x] C01 — The installable CLI builds and its smoke test runs through the replacement gate locally and under the existing CI `check` job.
   - Accept: `pnpm check`
-- [ ] C02 — The resolver loads PRD config, discovers skills and computes a cycle-safe closure with actionable validation errors.
+- [x] C02 — The resolver loads PRD config, discovers skills and computes a cycle-safe closure with actionable validation errors.
   - Accept: `node --test test/resolution.test.mjs`
   - Depends: C01
 - [x] C03 — The reconciler preserves unmanaged paths and converges after interruption or overlapping writers.
