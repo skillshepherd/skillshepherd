@@ -1,7 +1,16 @@
-import { lstatSync, readlinkSync, realpathSync, rmdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readlinkSync,
+	realpathSync,
+	rmdirSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export type Identity = { device: string; inode: string };
+export type OwnedDirectory = { path: string; identity: Identity };
 export type LinkIdentity = Identity & { modified: string; target: string };
 
 export function entry(path: string) {
@@ -98,14 +107,89 @@ export function folderEntry(path: string) {
 	return stat;
 }
 
+function canonicalDirectory(path: string) {
+	const stat = folderEntry(path);
+	if (!stat) {
+		return path;
+	}
+	const parent = dirname(path);
+	const names = readdirSync(parent);
+	if (names.includes(basename(path))) {
+		return path;
+	}
+	const recorded = identity(stat);
+	const matches = names
+		.map((name) => join(parent, name))
+		.filter((candidate) => {
+			const live = entry(candidate);
+			return live?.isDirectory() && sameIdentity(identity(live), recorded);
+		});
+	if (matches.length !== 1) {
+		throw new Error(`Cannot identify the directory entry for ${path}`);
+	}
+	return matches[0];
+}
+
 export function actualFolder(path: string) {
 	const parent = dirname(resolve(path));
 	const root = realpathSync.native(dirname(parent));
-	const actualParent = join(root, basename(parent));
-	const folder = join(actualParent, basename(path));
-	folderEntry(actualParent);
-	folderEntry(folder);
-	return folder;
+	const actualParent = canonicalDirectory(join(root, basename(parent)));
+	return canonicalDirectory(join(actualParent, basename(path)));
+}
+
+export function existingActualFolder(path: string) {
+	try {
+		const root = dirname(dirname(path));
+		if (realPathIfPresent(root) !== root) {
+			return undefined;
+		}
+		const actual = actualFolder(path);
+		return folderEntry(actual) ? actual : undefined;
+	} catch {
+		// Old ownership records can refer to paths now missing or redirected.
+		return undefined;
+	}
+}
+
+export function destinationScratch(folder: string, device: bigint) {
+	let path = join(folder, ".git");
+	let stat = entry(path);
+	let created: OwnedDirectory | undefined;
+	if (!stat) {
+		mkdirSync(path, { mode: 0o700 });
+		stat = folderEntry(path);
+		if (!stat) {
+			throw new Error(`Scratch directory disappeared: ${path}`);
+		}
+		created = { path, identity: identity(stat) };
+	} else if (stat.isFile()) {
+		// A linked worktree has a .git file rather than a directory.
+		path = execFileSync(
+			"git",
+			["-C", folder, "rev-parse", "--absolute-git-dir"],
+			{
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		).replace(/\n$/, "");
+		stat = folderEntry(path);
+	}
+	if (
+		!stat?.isDirectory() ||
+		stat.dev !== device ||
+		realPathIfPresent(path) !== path
+	) {
+		throw new Error(
+			`No real scratch directory on the destination filesystem: ${path}`,
+		);
+	}
+	return { path, stat, created };
+}
+
+export function removeOwnedEmpty(directory: OwnedDirectory | undefined) {
+	if (directory && sameDirectory(directory.path, directory.identity)) {
+		removeEmpty(directory.path);
+	}
 }
 
 export function pointsTo(path: string, live: LinkIdentity, wanted: string) {

@@ -457,6 +457,16 @@ function killDuringCaseProbe(f, wanted, point = "candidate") {
 		import { syncBuiltinESMExports } from "node:module";
 		import { withLinkWriter } from ${JSON.stringify(linksModule)};
 		const [state, folder, desire, point] = process.argv.slice(1);
+		const mkdir = fs.mkdirSync;
+		fs.mkdirSync = (path, options) => {
+			const result = mkdir(path, options);
+			const name = basename(path);
+			if ((point === "root" && (name === ".git" || (name.startsWith(".shepherd-case-") && name !== ".shepherd-case-entries"))) ||
+				(point === "entries" && name === ".shepherd-case-entries")) {
+				process.kill(process.pid, "SIGKILL");
+			}
+			return result;
+		};
 		const link = fs.linkSync;
 		fs.linkSync = (source, path) => {
 			const result = link(source, path);
@@ -542,6 +552,9 @@ test("a writer killed during a case probe leaves no probe after retry", (t) => {
 		["demo", f.two],
 	];
 	killDuringCaseProbe(f, wanted);
+	const { probe } = JSON.parse(
+		readFileSync(join(f.state, "links.json"), "utf8"),
+	);
 	if (lstatSync(join(f.project, ".GIT"), { throwIfNoEntry: false })) {
 		assert.throws(() => f.reconcile(wanted), /Conflicting skill paths/);
 	} else {
@@ -551,10 +564,62 @@ test("a writer killed during a case probe leaves no probe after retry", (t) => {
 	const clean = f.run("git", ["clean", "-nd"]);
 	assert.equal(clean.status, 0, clean.stderr);
 	assert.doesNotMatch(clean.stdout, /\.shepherd-case-/);
+	missing(dirname(probe.path));
 	assert.deepEqual(
 		readdirSync(f.project).filter((name) => name.startsWith(".shepherd-case-")),
 		[],
 	);
+});
+
+for (const point of ["root", "entries"]) {
+	test(`a writer killed creating the probe ${point} leaves no untracked probe after retry`, (t) => {
+		const f = setup(t);
+		assert.equal(f.run("git", ["init", "-q"]).status, 0);
+		const wanted = [
+			["Demo", f.one],
+			["demo", f.two],
+		];
+		killDuringCaseProbe(f, wanted, point);
+		if (lstatSync(join(f.project, ".GIT"), { throwIfNoEntry: false })) {
+			assert.throws(() => f.reconcile(wanted), /Conflicting skill paths/);
+		} else {
+			f.reconcile(wanted);
+			assert.equal(readlinkSync(join(f.first, "Demo")), f.one);
+			assert.equal(readlinkSync(join(f.first, "demo")), f.two);
+		}
+		f.reconcile([]);
+		assert.equal(readLinkState(f.state).folders.size, 0);
+		const clean = f.run("git", ["clean", "-nd"]);
+		assert.equal(clean.status, 0, clean.stderr);
+		assert.doesNotMatch(clean.stdout, /\.shepherd-case-/);
+	});
+}
+
+test("probe recovery preserves a replacement for an unrecorded scratch directory", (t) => {
+	const f = setup(t);
+	assert.equal(f.run("git", ["init", "-q"]).status, 0);
+	killDuringCaseProbe(
+		f,
+		[
+			["Demo", f.one],
+			["demo", f.two],
+		],
+		"root",
+	);
+	const { probe } = JSON.parse(
+		readFileSync(join(f.state, "links.json"), "utf8"),
+	);
+	assert.equal(probe.container, undefined);
+	const path = dirname(probe.path);
+	renameSync(path, join(f.root, "original-probe"));
+	mkdirSync(path);
+	const replacement = identity(path);
+
+	f.reconcile([]);
+	assert.deepEqual(identity(path), replacement);
+	const clean = f.run("git", ["clean", "-nd"]);
+	assert.equal(clean.status, 0, clean.stderr);
+	assert.equal(clean.stdout, "");
 });
 
 for (const kind of ["directory", "file"]) {
@@ -565,13 +630,12 @@ for (const kind of ["directory", "file"]) {
 			["demo", f.two],
 		];
 		killDuringCaseProbe(f, wanted);
-		const probes = readdirSync(f.project).filter((name) =>
-			name.startsWith(".shepherd-case-"),
-		);
-		assert.equal(probes.length, 1);
 		const { probe } = JSON.parse(
 			readFileSync(join(f.state, "links.json"), "utf8"),
 		);
+		const root = dirname(probe.path);
+		assert.ok(basename(root).startsWith(".shepherd-case-"));
+		assert.equal(lstatSync(root).isDirectory(), true);
 		const path = join(probe.path, "Demo");
 		renameSync(path, join(f.root, "moved-probe-entry"));
 		if (kind === "directory") {
@@ -867,6 +931,207 @@ for (const point of ["unrecorded-stage", "stage"]) {
 		assert.equal(status.stdout, "");
 	});
 }
+
+for (const point of ["outer-created", "inner-removed"]) {
+	test(`a cross-device stage killed at ${point} leaves no untracked scratch after retry`, (t) => {
+		const f = setup(t);
+		assert.equal(f.run("git", ["init", "-q"]).status, 0);
+		mkdirSync(f.first, { recursive: true });
+		writeFileSync(join(f.first, "keep"), "owner");
+		assert.equal(f.run("git", ["add", "."]).status, 0);
+		const source = `
+			import fs from "node:fs";
+			import { basename, dirname } from "node:path";
+			import { syncBuiltinESMExports } from "node:module";
+			import { withLinkWriter } from ${JSON.stringify(linksModule)};
+			const [state, folder, target, point] = process.argv.slice(1);
+			const stat = fs.lstatSync;
+			fs.lstatSync = (path, options) => {
+				const result = stat(path, options);
+				if (path === state && result) result.dev = -1n;
+				return result;
+			};
+			const mkdir = fs.mkdirSync;
+			fs.mkdirSync = (path, options) => {
+				const result = mkdir(path, options);
+				if (point === "outer-created" && dirname(path) === folder &&
+					(basename(path).startsWith(".shepherd-link-") || basename(path) === ".git")) {
+					process.kill(process.pid, "SIGKILL");
+				}
+				return result;
+			};
+			const rmdir = fs.rmdirSync;
+			fs.rmdirSync = path => {
+				const result = rmdir(path);
+				if (point === "inner-removed" &&
+					(basename(path) === ".git" || basename(path).startsWith(".shepherd-link-"))) {
+					process.kill(process.pid, "SIGKILL");
+				}
+				return result;
+			};
+			syncBuiltinESMExports();
+			withLinkWriter(state, writer => writer.reconcile([
+				{ folder, desired: new Map([["demo", target]]) },
+			]));
+		`;
+		const killed = f.run(process.execPath, [
+			"--input-type=module",
+			"-e",
+			source,
+			f.state,
+			f.first,
+			f.one,
+			point,
+		]);
+		assert.equal(killed.signal, "SIGKILL", killed.stderr);
+		withLinkWriter(f.state, (writer) =>
+			writer.reconcile([
+				{ folder: f.first, desired: new Map([["demo", f.one]]) },
+			]),
+		);
+		assert.equal(readlinkSync(join(f.first, "demo")), f.one);
+		withLinkWriter(f.state, (writer) =>
+			writer.reconcile([{ folder: f.first, desired: new Map() }]),
+		);
+		assert.equal(readLinkState(f.state).folders.size, 0);
+		assert.equal(readFileSync(join(f.first, "keep"), "utf8"), "owner");
+		const clean = f.run("git", ["clean", "-nd"]);
+		assert.equal(clean.status, 0, clean.stderr);
+		assert.equal(clean.stdout, "");
+		if (point === "inner-removed") {
+			missing(join(f.first, ".git"));
+		}
+	});
+}
+
+for (const replaced of [false, true]) {
+	test(`recovery of an old cross-device stage ${replaced ? "preserves a replacement container" : "removes its recorded outer directory"}`, (t) => {
+		const f = setup(t);
+		mkdirSync(f.first, { recursive: true });
+		const outer = join(f.first, ".shepherd-link-old");
+		const scratch = join(outer, ".git");
+		mkdirSync(scratch, { recursive: true });
+		const recordIdentity = (path) => {
+			const { ino, dev } = identity(path);
+			return { device: dev.toString(), inode: ino.toString() };
+		};
+		const pending = {
+			folder: f.first,
+			folderIdentity: recordIdentity(f.first),
+			name: "demo",
+			stage: join(scratch, "demo"),
+			stagingDirectory: recordIdentity(scratch),
+			stagingContainer: recordIdentity(outer),
+		};
+		rmSync(scratch, { recursive: true });
+		if (replaced) {
+			renameSync(outer, join(f.root, "original-stage-container"));
+			mkdirSync(outer);
+		}
+		const before = identity(outer);
+		mkdirSync(f.state, { recursive: true });
+		writeFileSync(
+			join(f.state, "links.json"),
+			JSON.stringify({ version: 1, baseProfiles: [], folders: [], pending }),
+		);
+		f.reconcile([]);
+		if (replaced) {
+			assert.deepEqual(identity(outer), before);
+		} else {
+			missing(outer);
+		}
+	});
+}
+
+for (const action of ["create", "clear"]) {
+	test(`an alias of the skills folder can ${action} links under the actual ownership key`, (t) => {
+		const f = setup(t);
+		mkdirSync(f.first, { recursive: true });
+		const wanted = [["demo", f.one]];
+		if (action === "clear") {
+			f.reconcile(wanted);
+		}
+		const aliasParent = join(f.project, ".CLAUDE");
+		const alias = join(aliasParent, "SKILLS");
+		const stat = fs.lstatSync;
+		const readdir = fs.readdirSync;
+		const realpath = fs.realpathSync.native;
+		function lookup(path) {
+			const [parent, name, ...rest] = relative(f.project, path).split("/");
+			if ([".CLAUDE", ".claude"].includes(parent)) {
+				return join(
+					f.project,
+					".claude",
+					name === "SKILLS" ? "skills" : (name ?? ""),
+					...rest,
+				);
+			}
+			return path;
+		}
+		t.mock.method(fs, "lstatSync", (path, options) =>
+			stat(lookup(path), options),
+		);
+		t.mock.method(fs, "readdirSync", (path, options) =>
+			readdir(lookup(path), options),
+		);
+		t.mock.method(fs.realpathSync, "native", (path) => realpath(lookup(path)));
+		try {
+			syncBuiltinESMExports();
+			withLinkWriter(f.state, (writer) =>
+				writer.reconcile([
+					{
+						folder: alias,
+						desired: new Map(action === "create" ? wanted : []),
+					},
+				]),
+			);
+			if (action === "create") {
+				assert.equal(readlinkSync(join(f.first, "demo")), f.one);
+				assert.deepEqual([...readLinkState(f.state).folders.keys()], [f.first]);
+			} else {
+				missing(join(f.first, "demo"));
+				assert.equal(readLinkState(f.state).folders.has(f.first), false);
+			}
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+test("a legacy case-aliased ownership record is read and cleared under the actual path", (t) => {
+	const f = setup(t);
+	f.reconcile([["demo", f.one]]);
+	const alias = join(f.project, ".CLAUDE", "skills");
+	const journalPath = join(f.state, "links.json");
+	const journal = JSON.parse(readFileSync(journalPath, "utf8"));
+	const folder = journal.folders.find(([path]) => path === f.first);
+	folder[0] = alias;
+	writeFileSync(journalPath, JSON.stringify(journal));
+	const stat = fs.lstatSync;
+	const aliasParent = dirname(alias);
+	function lookup(path) {
+		if (path === aliasParent || path.startsWith(`${aliasParent}/`)) {
+			return join(dirname(f.first), relative(aliasParent, path));
+		}
+		return path;
+	}
+	t.mock.method(fs, "lstatSync", (path, options) =>
+		stat(lookup(path), options),
+	);
+	try {
+		syncBuiltinESMExports();
+		const state = readLinkState(f.state);
+		assert.ok(state.folders.has(f.first));
+		assert.equal(state.folders.has(alias), false);
+		f.reconcile([]);
+		missing(join(f.first, "demo"));
+		assert.equal(readLinkState(f.state).folders.size, 0);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+});
 
 test("inspection reports drift without writes; prune never creates links", (t) => {
 	const f = setup(t);

@@ -10,12 +10,14 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+	destinationScratch,
 	entry,
 	folderEntry,
 	type Identity,
 	identity,
 	liveLink,
 	removeEmpty,
+	removeOwnedEmpty,
 	sameDirectory,
 	sameIdentity,
 	sameLink,
@@ -107,6 +109,7 @@ export function recoverCaseProbe(directory: string) {
 	const probe = loadJournal(directory).probe;
 	if (probe) {
 		cleanProbe(probe);
+		removeOwnedEmpty(probe.scratchRoot);
 		saveProbe(directory);
 	}
 }
@@ -129,15 +132,17 @@ export function caseConflicts(
 		ancestor = dirname(ancestor);
 		parent = folderEntry(ancestor);
 	}
-	const root = join(ancestor, `.shepherd-case-${randomUUID()}`);
+	const destination = destinationScratch(ancestor, parent.dev);
+	const root = join(destination.path, `.shepherd-case-${randomUUID()}`);
 	const probe = join(root, ".shepherd-case-entries");
 	const scratch = join(root, ".git");
 	const marker = { name: `.marker-${randomUUID()}` };
 	const pending: PendingProbe = {
 		path: probe,
-		parentIdentity: identity(parent),
+		parentIdentity: identity(destination.stat),
 		names: candidates,
 		marker,
+		scratchRoot: destination.created,
 	};
 	saveProbe(directory, pending);
 	try {
@@ -185,6 +190,7 @@ export function caseConflicts(
 		return [];
 	} finally {
 		cleanProbe(pending);
+		removeOwnedEmpty(pending.scratchRoot);
 		saveProbe(directory);
 	}
 }

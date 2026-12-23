@@ -2,13 +2,12 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
-	entry,
+	existingActualFolder,
 	type Identity,
-	identity,
 	type LinkIdentity,
 	liveLink,
-	realPathIfPresent,
-	sameIdentity,
+	type OwnedDirectory,
+	sameDirectory,
 	sameLink,
 } from "./filesystem.ts";
 
@@ -24,6 +23,7 @@ export type PendingLink = {
 	stage: string;
 	stagingDirectory?: Identity;
 	stagingContainer?: Identity;
+	scratchRoot?: OwnedDirectory;
 	link?: LinkIdentity;
 };
 
@@ -33,6 +33,7 @@ export type PendingProbe = {
 	probeIdentity?: Identity;
 	names: string[];
 	container?: Identity;
+	scratchRoot?: OwnedDirectory;
 	marker?: { name: string; identity?: Identity; parentIdentity?: Identity };
 };
 
@@ -110,27 +111,37 @@ function writeJournal(directory: string, journal: Journal) {
 }
 
 export function sameFolder(pending: PendingLink) {
-	if (realPathIfPresent(pending.folder) !== pending.folder) {
-		return false;
-	}
-	const stat = entry(pending.folder);
-	return (
-		stat?.isDirectory() && sameIdentity(identity(stat), pending.folderIdentity)
-	);
+	const actual = existingActualFolder(pending.folder);
+	return actual !== undefined && sameDirectory(actual, pending.folderIdentity);
 }
 
 export function stateFromJournal(journal: Journal) {
-	const folders = new Map(
-		journal.folders.map(([folder, links]) => [folder, new Map(links)]),
-	);
+	const folders = new Map<string, Map<string, LinkIdentity>>();
+	for (const [folder, links] of journal.folders) {
+		const actual = existingActualFolder(folder) ?? folder;
+		const canonical = folders.get(actual) ?? new Map<string, LinkIdentity>();
+		for (const [name, link] of links) {
+			if (
+				!canonical.has(name) ||
+				sameLink(liveLink(join(actual, name)), link)
+			) {
+				canonical.set(name, link);
+			}
+		}
+		folders.set(actual, canonical);
+	}
 	const pending = journal.pending;
-	if (pending?.link && sameFolder(pending)) {
-		const live = liveLink(join(pending.folder, pending.name));
+	const actual = pending && existingActualFolder(pending.folder);
+	if (
+		pending?.link &&
+		actual &&
+		sameDirectory(actual, pending.folderIdentity)
+	) {
+		const live = liveLink(join(actual, pending.name));
 		if (live && sameLink(live, pending.link)) {
-			const links =
-				folders.get(pending.folder) ?? new Map<string, LinkIdentity>();
+			const links = folders.get(actual) ?? new Map<string, LinkIdentity>();
 			links.set(pending.name, live);
-			folders.set(pending.folder, links);
+			folders.set(actual, links);
 		}
 	}
 	return { baseProfiles: journal.baseProfiles, folders };

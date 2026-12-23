@@ -11,6 +11,7 @@ import {
 	actualFolder,
 	assertLinkName,
 	assertTarget,
+	destinationScratch,
 	entry,
 	folderEntry,
 	identity,
@@ -19,6 +20,7 @@ import {
 	pointsTo,
 	realPathIfPresent,
 	removeEmpty,
+	removeOwnedEmpty,
 	sameDirectory,
 	sameLink,
 } from "./filesystem.ts";
@@ -152,17 +154,13 @@ function cleanStage(pending: PendingLink) {
 	const path = resolve(pending.folder, pending.stage);
 	const scratch = dirname(path);
 	if (
-		pending.stagingDirectory
-			? !sameDirectory(scratch, pending.stagingDirectory)
-			: !sameFolder(pending)
+		pending.stagingDirectory &&
+		sameDirectory(scratch, pending.stagingDirectory)
 	) {
-		return;
-	}
-	// A symlink without a recorded identity might be a replacement.
-	if (pending.link && sameLink(liveLink(path), pending.link)) {
-		unlinkSync(path);
-	}
-	if (pending.stagingDirectory) {
+		// A symlink without a recorded identity might be a replacement.
+		if (pending.link && sameLink(liveLink(path), pending.link)) {
+			unlinkSync(path);
+		}
 		removeEmpty(scratch);
 	}
 	const container = dirname(scratch);
@@ -172,6 +170,7 @@ function cleanStage(pending: PendingLink) {
 	) {
 		removeEmpty(container);
 	}
+	removeOwnedEmpty(pending.scratchRoot);
 }
 
 function requireSameLink(path: string, recorded: LinkIdentity) {
@@ -204,33 +203,24 @@ function publishLink(
 		privateState && entry(privateState)?.dev === stat.dev
 			? privateState
 			: undefined;
-	const container = join(
-		privateRoot ?? change.folder,
-		`.shepherd-link-${randomUUID()}`,
-	);
 	// A destination-mounted skills folder may have no other writable directory
-	// on its filesystem. Keep uncertain stages in a reserved .git subtree of
-	// our private scratch directory, without editing the project's own metadata.
-	const scratch = privateRoot ? container : join(container, ".git");
+	// on its filesystem. Start under .git so even unrecorded stages are private.
+	const destination = privateRoot
+		? { path: privateRoot, created: undefined }
+		: destinationScratch(change.folder, stat.dev);
+	const scratch = join(destination.path, `.shepherd-link-${randomUUID()}`);
 	const staged = join(scratch, change.name);
 	const pending: PendingLink = {
 		folder: change.folder,
 		folderIdentity: identity(stat),
 		name: change.name,
 		stage: staged,
+		scratchRoot: destination.created,
 	};
 	saveJournal(directory, state, pending);
 	boundary?.("intent");
 
-	mkdirSync(container, { mode: 0o700 });
-	if (scratch !== container) {
-		const containerStat = folderEntry(container);
-		if (!containerStat) {
-			throw new Error(`Staging directory disappeared: ${container}`);
-		}
-		pending.stagingContainer = identity(containerStat);
-		mkdirSync(scratch, { mode: 0o700 });
-	}
+	mkdirSync(scratch, { mode: 0o700 });
 	const scratchStat = folderEntry(scratch);
 	if (!scratchStat) {
 		throw new Error(`Staging directory disappeared: ${scratch}`);
