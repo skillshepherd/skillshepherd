@@ -1,14 +1,14 @@
 # Handover
 
-Updated: 2026-12-22, plan 001 C03 resumed review stop
+Updated: 2026-12-23, plan 001 C03 review stop
 
 ## Where we are
 
-C01 shipped the CLI harness. [C02 (PR #8)](https://github.com/skillshepherd/skillshepherd/pull/8) merged the resolver. C03 fixed F7 and stopped again at the three-round review cap with F8, F9 and F10 open. There is no C03 implementation PR.
+C01 shipped the CLI harness. [C02 (PR #8)](https://github.com/skillshepherd/skillshepherd/pull/8) merged the resolver. The resumed C03 review verified F7–F13 and reached the three-round cap with F14 and F15 open. There is no C03 implementation PR.
 
 ## Prove it
 
-At C03 head [`9bace4e`](https://github.com/skillshepherd/skillshepherd/commit/9bace4e0d263c71f5d1c7efe864fe70d4ad8464e), the reviewer ran `pnpm install --frozen-lockfile`, `pnpm check` (47 tests passed), and `node --test test/links.test.mjs` (34 passed). The reviewer reproduced F8 and F9 separately.
+At C03 head [`dfcce97`](https://github.com/skillshepherd/skillshepherd/commit/dfcce97c6bb1242adca63822e49f57c6ffa4f105), `pnpm check` passed (67 tests), and `node --test test/links.test.mjs` passed (54 tests). Independent review reproduced F14 and F15 on a linked worktree whose Git administration is on another filesystem.
 
 ## Active chunk
 
@@ -16,7 +16,7 @@ At C03 head [`9bace4e`](https://github.com/skillshepherd/skillshepherd/commit/9b
 
 ## Next action
 
-Confirm on this PR whether to resume with F8–F10, then merge the handover and run `execute-plan docs/plans/001_skill-profiles.md`. The dispatcher can start that run after merge.
+Confirm on this PR whether to resume with F14–F15, then merge the handover. The dispatcher can run `execute-plan docs/plans/001_skill-profiles.md` after merge.
 
 ## Decisions not to reopen
 
@@ -26,11 +26,10 @@ Confirm on this PR whether to resume with F8–F10, then merge the handover and 
 
 ## Open questions
 
-Approve another review cycle to fix F8–F10 on the pushed C03 branch?
+Approve another review cycle to fix F14–F15 on the pushed C03 branch?
 
 ## Known issues
 
-- F8: The uppercase key splits sharp-S aliases (`demoẞ` and `demoß`), causing link loss, false conflicts or a partial apply.
-- F9: Recovery can delete an unrecorded probe marker's replacement by matching its name and attributes rather than its identity.
-- F10: Two new C03 decision rows describe a probe strategy and then explicitly reverse it. Record the final choice once.
+- F14: A kill immediately after creating the provisional `.claude` directory can leave it behind after retry and clear.
+- F15: A replacement at the provisional path can be recorded and deleted if it arrives before the identity lookup.
 - Case-insensitive lookups were simulated on Linux; native macOS was not tested.
