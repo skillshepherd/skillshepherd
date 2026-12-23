@@ -1,14 +1,14 @@
 # Handover
 
-Updated: 2026-12-23, plan 001 C03 review stop
+Updated: 2026-12-23, plan 001 C03 owner decision
 
 ## Where we are
 
-C01 shipped the CLI harness. [C02 (PR #8)](https://github.com/skillshepherd/skillshepherd/pull/8) merged the resolver. The resumed C03 review verified F7–F13 and reached the three-round cap with F14 and F15 open. There is no C03 implementation PR.
+C01 shipped the CLI harness and [C02 (PR #8)](https://github.com/skillshepherd/skillshepherd/pull/8) merged the resolver. C03 has no implementation PR. The resumed review reproduced F14–F15 and found F16. C04–C08 wait for C03.
 
 ## Prove it
 
-At C03 head [`dfcce97`](https://github.com/skillshepherd/skillshepherd/commit/dfcce97c6bb1242adca63822e49f57c6ffa4f105), `pnpm check` passed (67 tests), and `node --test test/links.test.mjs` passed (54 tests). Independent review reproduced F14 and F15 on a linked worktree whose Git administration is on another filesystem.
+At C03 head [`dfcce97`](https://github.com/skillshepherd/skillshepherd/commit/dfcce97c6bb1242adca63822e49f57c6ffa4f105), `pnpm check` passed 67 tests and `node --test test/links.test.mjs` passed 54 tests. Independent review and the implementer reproduced the open findings despite the passing suite.
 
 ## Active chunk
 
@@ -16,7 +16,7 @@ At C03 head [`dfcce97`](https://github.com/skillshepherd/skillshepherd/commit/df
 
 ## Next action
 
-Confirm on this PR whether to resume with F14–F15, then merge the handover. The dispatcher can run `execute-plan docs/plans/001_skill-profiles.md` after merge.
+Decide the guarantee below on the handover PR, then merge it. The dispatcher can resume with `execute-plan docs/plans/001_skill-profiles.md`.
 
 ## Decisions not to reopen
 
@@ -26,10 +26,11 @@ Confirm on this PR whether to resume with F14–F15, then merge the handover. Th
 
 ## Open questions
 
-Approve another review cycle to fix F14–F15 on the pushed C03 branch?
+Must reconciliation preserve unmanaged paths even when another process changes them during a filesystem operation, or may it require external edits to stay outside an active reconciliation? If the strict guarantee stands, what platform restrictions or behavior changes may C03 use?
 
 ## Known issues
 
-- F14: A kill immediately after creating the provisional `.claude` directory can leave it behind after retry and clear.
+- F14: A kill immediately after creating provisional `.claude` or `.claude/.git` can leave `.claude` behind after retry and clear.
 - F15: A replacement at the provisional path can be recorded and deleted if it arrives before the identity lookup.
+- F16: Removal can delete a replacement that arrives after the managed link's identity was checked.
 - Case-insensitive lookups were simulated on Linux; native macOS was not tested.
