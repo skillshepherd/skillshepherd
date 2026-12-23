@@ -8,7 +8,7 @@ import {
 	readdirSync,
 	unlinkSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import {
 	destinationScratch,
 	entry,
@@ -22,7 +22,12 @@ import {
 	sameIdentity,
 	sameLink,
 } from "./filesystem.ts";
-import { loadJournal, type PendingProbe, saveProbe } from "./state.ts";
+import {
+	loadJournal,
+	type PendingProbe,
+	type ProbeRecovery,
+	saveProbe,
+} from "./state.ts";
 
 export function liveAliases(folder: string, names: Iterable<string>) {
 	const aliases = new Map<string, string>();
@@ -105,12 +110,19 @@ function cleanProbe(probe: PendingProbe) {
 	}
 }
 
+function finishProbe(directory: string, probe: ProbeRecovery) {
+	if (probe.path !== undefined) {
+		cleanProbe(probe);
+		removeOwnedEmpty(probe.scratchRoot);
+	}
+	removeOwnedEmpty(probe.provisional);
+	saveProbe(directory);
+}
+
 export function recoverCaseProbe(directory: string) {
 	const probe = loadJournal(directory).probe;
 	if (probe) {
-		cleanProbe(probe);
-		removeOwnedEmpty(probe.scratchRoot);
-		saveProbe(directory);
+		finishProbe(directory, probe);
 	}
 }
 
@@ -132,20 +144,41 @@ export function caseConflicts(
 		ancestor = dirname(ancestor);
 		parent = folderEntry(ancestor);
 	}
-	const destination = destinationScratch(ancestor, parent.dev);
-	const root = join(destination.path, `.shepherd-case-${randomUUID()}`);
-	const probe = join(root, ".shepherd-case-entries");
-	const scratch = join(root, ".git");
-	const marker = { name: `.marker-${randomUUID()}` };
-	const pending: PendingProbe = {
-		path: probe,
-		parentIdentity: identity(destination.stat),
-		names: candidates,
-		marker,
-		scratchRoot: destination.created,
-	};
-	saveProbe(directory, pending);
+	let recovery: ProbeRecovery | undefined;
 	try {
+		let destination = destinationScratch(ancestor);
+		if (destination.stat.dev !== parent.dev && ancestor !== folder) {
+			// A fresh linked worktree may point to Git administration on a
+			// different device. Probe below the first missing destination
+			// component to inherit local lookup rules without publishing links.
+			const path = join(ancestor, relative(ancestor, folder).split(sep)[0]);
+			const provisional = {
+				path,
+				identity: identity(mkdirProbeDirectory(path, 0o777)),
+			};
+			recovery = { provisional };
+			saveProbe(directory, recovery);
+			destination = destinationScratch(path);
+		}
+		if (destination.stat.dev !== parent.dev) {
+			throw new Error(
+				`No real scratch directory on the destination filesystem: ${destination.path}`,
+			);
+		}
+		const root = join(destination.path, `.shepherd-case-${randomUUID()}`);
+		const probe = join(root, ".shepherd-case-entries");
+		const scratch = join(root, ".git");
+		const marker = { name: `.marker-${randomUUID()}` };
+		const pending: PendingProbe = {
+			path: probe,
+			parentIdentity: identity(destination.stat),
+			names: candidates,
+			marker,
+			scratchRoot: destination.created,
+			provisional: recovery?.provisional,
+		};
+		recovery = pending;
+		saveProbe(directory, pending);
 		pending.container = identity(mkdirProbeDirectory(root));
 		saveProbe(directory, pending);
 		pending.probeIdentity = identity(mkdirProbeDirectory(probe));
@@ -189,14 +222,14 @@ export function caseConflicts(
 		}
 		return [];
 	} finally {
-		cleanProbe(pending);
-		removeOwnedEmpty(pending.scratchRoot);
-		saveProbe(directory);
+		if (recovery) {
+			finishProbe(directory, recovery);
+		}
 	}
 }
 
-function mkdirProbeDirectory(path: string) {
-	mkdirSync(path, { mode: 0o700 });
+function mkdirProbeDirectory(path: string, mode = 0o700) {
+	mkdirSync(path, { mode });
 	const stat = folderEntry(path);
 	if (!stat) {
 		throw new Error(`Name probe directory disappeared: ${path}`);

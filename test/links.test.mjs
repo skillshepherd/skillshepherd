@@ -450,17 +450,31 @@ test("distinct case variants can coexist on a destination that supports them", (
 	}
 });
 
-function killDuringCaseProbe(f, wanted, point = "candidate") {
+function killDuringCaseProbe(
+	f,
+	wanted,
+	point = "candidate",
+	offDeviceAdmin = "",
+) {
 	const source = `
 		import fs from "node:fs";
 		import { basename, dirname } from "node:path";
 		import { syncBuiltinESMExports } from "node:module";
 		import { withLinkWriter } from ${JSON.stringify(linksModule)};
-		const [state, folder, desire, point] = process.argv.slice(1);
+		const [state, folder, desire, point, offDeviceAdmin] = process.argv.slice(1);
+		const stat = fs.lstatSync;
+		fs.lstatSync = (path, options) => {
+			const result = stat(path, options);
+			if (path === offDeviceAdmin && result) result.dev = -1n;
+			return result;
+		};
 		const mkdir = fs.mkdirSync;
 		fs.mkdirSync = (path, options) => {
-			const result = mkdir(path, options);
 			const name = basename(path);
+			if (point === "before-scratch" && name === ".git") {
+				process.kill(process.pid, "SIGKILL");
+			}
+			const result = mkdir(path, options);
 			if ((point === "root" && (name === ".git" || (name.startsWith(".shepherd-case-") && name !== ".shepherd-case-entries"))) ||
 				(point === "entries" && name === ".shepherd-case-entries")) {
 				process.kill(process.pid, "SIGKILL");
@@ -501,10 +515,177 @@ function killDuringCaseProbe(f, wanted, point = "candidate") {
 		f.first,
 		JSON.stringify(wanted),
 		point,
+		offDeviceAdmin,
 	]);
 	assert.equal(killed.signal, "SIGKILL", killed.stderr);
 	missing(f.first);
 }
+
+function separateGitAdministration(f) {
+	const admin = join(f.root, "git-admin");
+	const git = f.run("git", ["init", "-q", "--separate-git-dir", admin]);
+	assert.equal(git.status, 0, git.stderr);
+	return admin;
+}
+
+for (const foldsCase of [false, true]) {
+	test(`a fresh worktree with off-device Git administration ${foldsCase ? "rejects case aliases before activation" : "applies distinct names"}`, (t) => {
+		const f = setup(t);
+		const admin = separateGitAdministration(f);
+		const gitFile = join(f.project, ".git");
+		const originalGitFile = identity(gitFile);
+		const stat = fs.lstatSync;
+		const link = fs.linkSync;
+		const unlink = fs.unlinkSync;
+		function lookup(path) {
+			return foldsCase && basename(dirname(path)) === ".shepherd-case-entries"
+				? join(dirname(path), basename(path).toLowerCase())
+				: path;
+		}
+		t.mock.method(fs, "lstatSync", (path, options) => {
+			const result = stat(lookup(path), options);
+			if (path === admin && result) {
+				result.dev = -1n;
+			}
+			return result;
+		});
+		t.mock.method(fs, "linkSync", (source, path) => link(source, lookup(path)));
+		t.mock.method(fs, "unlinkSync", (path) => unlink(lookup(path)));
+		try {
+			syncBuiltinESMExports();
+			if (foldsCase) {
+				assert.throws(
+					() =>
+						f.reconcile([
+							["Demo", f.one],
+							["demo", f.two],
+						]),
+					/Conflicting skill paths:[\s\S]*Demo[\s\S]*demo/,
+				);
+				missing(dirname(f.first));
+				missing(dirname(f.second));
+				assert.equal(readLinkState(f.state).folders.size, 0);
+			} else {
+				f.reconcile(
+					[
+						["first", f.one],
+						["second", f.two],
+					],
+					{
+						preflight() {
+							missing(dirname(f.first));
+							missing(dirname(f.second));
+						},
+					},
+				);
+				for (const folder of [f.first, f.second]) {
+					assert.equal(readlinkSync(join(folder, "first")), f.one);
+					assert.equal(readlinkSync(join(folder, "second")), f.two);
+				}
+				f.reconcile([]);
+			}
+			assert.deepEqual(identity(gitFile), originalGitFile);
+			assert.deepEqual(
+				readdirSync(admin).filter((name) => name.startsWith(".shepherd-")),
+				[],
+			);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+for (const [point, replaced] of [
+	["before-scratch", false],
+	["candidate", false],
+	["candidate", true],
+]) {
+	test(`off-device probe recovery at ${point} ${replaced ? "preserves a replacement agent directory" : "removes its recorded provisional agent directory"}`, (t) => {
+		const f = setup(t);
+		const admin = separateGitAdministration(f);
+		killDuringCaseProbe(
+			f,
+			[
+				["first", f.one],
+				["second", f.two],
+			],
+			point,
+			admin,
+		);
+		const provisional = dirname(f.first);
+		assert.ok(lstatSync(provisional).isDirectory());
+		if (replaced) {
+			renameSync(provisional, join(f.root, "moved-provisional"));
+			mkdirSync(provisional);
+			writeFileSync(join(provisional, "owner"), "preserve");
+		}
+		const prior = identity(provisional);
+
+		f.reconcile([]);
+		if (replaced) {
+			assert.deepEqual(identity(provisional), prior);
+			assert.equal(
+				readFileSync(join(provisional, "owner"), "utf8"),
+				"preserve",
+			);
+		} else {
+			missing(provisional);
+			const clean = f.run("git", ["clean", "-nd"]);
+			assert.equal(clean.status, 0, clean.stderr);
+			assert.equal(clean.stdout, "");
+		}
+	});
+}
+
+test("an off-device probe does not remove a directory that wins its scratch name", (t) => {
+	const f = setup(t);
+	const admin = separateGitAdministration(f);
+	const stat = fs.lstatSync;
+	const mkdir = fs.mkdirSync;
+	let collision;
+	let before;
+	t.mock.method(fs, "lstatSync", (path, options) => {
+		const result = stat(path, options);
+		if (path === admin && result) {
+			result.dev = -1n;
+		}
+		return result;
+	});
+	t.mock.method(fs, "mkdirSync", (path, options) => {
+		if (basename(path).startsWith(".shepherd-case-") && !collision) {
+			mkdir(path, options);
+			collision = path;
+			before = identity(path);
+		}
+		return mkdir(path, options);
+	});
+	try {
+		syncBuiltinESMExports();
+		const wanted = [
+			["first", f.one],
+			["second", f.two],
+		];
+		assert.throws(() => f.reconcile(wanted), { code: "EEXIST" });
+		assert.deepEqual(identity(collision), before);
+		missing(f.first);
+		missing(f.second);
+
+		f.reconcile(wanted);
+		f.reconcile([]);
+		assert.deepEqual(identity(collision), before);
+		const status = f.run("git", [
+			"status",
+			"--porcelain",
+			"--untracked-files=all",
+		]);
+		assert.equal(status.status, 0, status.stderr);
+		assert.equal(status.stdout, "");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+});
 
 test("probe recovery preserves a replacement at an unrecorded marker path", (t) => {
 	const f = setup(t);

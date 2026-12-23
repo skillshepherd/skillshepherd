@@ -206,8 +206,13 @@ function publishLink(
 	// A destination-mounted skills folder may have no other writable directory
 	// on its filesystem. Start under .git so even unrecorded stages are private.
 	const destination = privateRoot
-		? { path: privateRoot, created: undefined }
-		: destinationScratch(change.folder, stat.dev);
+		? { path: privateRoot, stat, created: undefined }
+		: destinationScratch(change.folder);
+	if (destination.stat.dev !== stat.dev) {
+		throw new Error(
+			`No real scratch directory on the destination filesystem: ${destination.path}`,
+		);
+	}
 	const scratch = join(destination.path, `.shepherd-link-${randomUUID()}`);
 	const staged = join(scratch, change.name);
 	const pending: PendingLink = {

@@ -34,15 +34,19 @@ export type PendingProbe = {
 	names: string[];
 	container?: Identity;
 	scratchRoot?: OwnedDirectory;
+	provisional?: OwnedDirectory;
 	marker?: { name: string; identity?: Identity; parentIdentity?: Identity };
 };
+
+export type ProbeRecovery =
+	PendingProbe | { path?: never; provisional: OwnedDirectory };
 
 type Journal = {
 	version: 1;
 	baseProfiles: readonly string[];
 	folders: [string, [string, LinkIdentity][]][];
 	pending?: PendingLink;
-	probe?: PendingProbe;
+	probe?: ProbeRecovery;
 };
 
 export function linkStateDirectory(home = homedir(), env = process.env) {
@@ -98,7 +102,7 @@ export function saveJournal(
 	writeJournal(directory, journalFor(state, pending));
 }
 
-export function saveProbe(directory: string, probe?: PendingProbe) {
+export function saveProbe(directory: string, probe?: ProbeRecovery) {
 	writeJournal(directory, { ...loadJournal(directory), probe });
 }
 

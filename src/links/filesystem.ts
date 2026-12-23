@@ -151,7 +151,7 @@ export function existingActualFolder(path: string) {
 	}
 }
 
-export function destinationScratch(folder: string, device: bigint) {
+export function destinationScratch(folder: string) {
 	let path = join(folder, ".git");
 	let stat = entry(path);
 	let created: OwnedDirectory | undefined;
@@ -174,14 +174,8 @@ export function destinationScratch(folder: string, device: bigint) {
 		).replace(/\n$/, "");
 		stat = folderEntry(path);
 	}
-	if (
-		!stat?.isDirectory() ||
-		stat.dev !== device ||
-		realPathIfPresent(path) !== path
-	) {
-		throw new Error(
-			`No real scratch directory on the destination filesystem: ${path}`,
-		);
+	if (!stat?.isDirectory() || realPathIfPresent(path) !== path) {
+		throw new Error(`Not a real scratch directory: ${path}`);
 	}
 	return { path, stat, created };
 }
