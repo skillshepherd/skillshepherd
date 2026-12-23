@@ -32,7 +32,8 @@ export type PendingProbe = {
 	parentIdentity: Identity;
 	probeIdentity?: Identity;
 	names: string[];
-	marker?: { name: string; identity?: Identity };
+	container?: Identity;
+	marker?: { name: string; identity?: Identity; parentIdentity?: Identity };
 };
 
 type Journal = {

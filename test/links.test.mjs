@@ -450,21 +450,34 @@ test("distinct case variants can coexist on a destination that supports them", (
 	}
 });
 
-function killDuringCaseProbe(f, wanted) {
+function killDuringCaseProbe(f, wanted, point = "candidate") {
 	const source = `
 		import fs from "node:fs";
 		import { basename, dirname } from "node:path";
 		import { syncBuiltinESMExports } from "node:module";
 		import { withLinkWriter } from ${JSON.stringify(linksModule)};
-		const [state, folder, desire] = process.argv.slice(1);
+		const [state, folder, desire, point] = process.argv.slice(1);
 		const link = fs.linkSync;
 		fs.linkSync = (source, path) => {
 			const result = link(source, path);
-			if (basename(dirname(path)).startsWith(".shepherd-case-")) {
+			if (point === "candidate" && basename(dirname(path)).startsWith(".shepherd-case-")) {
 				process.kill(process.pid, "SIGKILL");
 			}
 			return result;
 		};
+		function afterMarkerCreation(path) {
+			if (point === "marker" && basename(path).startsWith(".marker-")) {
+				process.kill(process.pid, "SIGKILL");
+			}
+		}
+		for (const name of ["openSync", "writeFileSync"]) {
+			const syscall = fs[name];
+			fs[name] = (path, ...args) => {
+				const result = syscall(path, ...args);
+				afterMarkerCreation(path);
+				return result;
+			};
+		}
 		syncBuiltinESMExports();
 		withLinkWriter(state, writer => writer.reconcile([
 			{ folder, desired: new Map(JSON.parse(desire)) },
@@ -477,10 +490,49 @@ function killDuringCaseProbe(f, wanted) {
 		f.state,
 		f.first,
 		JSON.stringify(wanted),
+		point,
 	]);
 	assert.equal(killed.signal, "SIGKILL", killed.stderr);
 	missing(f.first);
 }
+
+test("probe recovery preserves a replacement at an unrecorded marker path", (t) => {
+	const f = setup(t);
+	assert.equal(f.run("git", ["init", "-q"]).status, 0);
+	const wanted = [
+		["Demo", f.one],
+		["demo", f.two],
+	];
+	killDuringCaseProbe(f, wanted, "marker");
+	const { probe } = JSON.parse(
+		readFileSync(join(f.state, "links.json"), "utf8"),
+	);
+	assert.equal(probe.marker.identity, undefined);
+	const scratch = probe.container
+		? join(dirname(probe.path), ".git")
+		: probe.path;
+	const marker = join(scratch, probe.marker.name);
+	renameSync(marker, join(f.root, "original-marker"));
+	writeFileSync(marker, "", { mode: 0 });
+	const replacement = identity(marker);
+
+	f.reconcile([["demo", f.one]]);
+	assert.equal(readlinkSync(join(f.first, "demo")), f.one);
+	f.reconcile([]);
+	assert.deepEqual(identity(marker), replacement);
+	assert.equal(
+		JSON.parse(readFileSync(join(f.state, "links.json"), "utf8")).probe,
+		undefined,
+	);
+	assert.equal(readLinkState(f.state).folders.size, 0);
+	const status = f.run("git", [
+		"status",
+		"--porcelain",
+		"--untracked-files=all",
+	]);
+	assert.equal(status.status, 0, status.stderr);
+	assert.equal(status.stdout, "");
+});
 
 test("a writer killed during a case probe leaves no probe after retry", (t) => {
 	const f = setup(t);
@@ -517,7 +569,10 @@ for (const kind of ["directory", "file"]) {
 			name.startsWith(".shepherd-case-"),
 		);
 		assert.equal(probes.length, 1);
-		const path = join(f.project, probes[0], "Demo");
+		const { probe } = JSON.parse(
+			readFileSync(join(f.state, "links.json"), "utf8"),
+		);
+		const path = join(probe.path, "Demo");
 		renameSync(path, join(f.root, "moved-probe-entry"));
 		if (kind === "directory") {
 			mkdirSync(path);
@@ -646,6 +701,95 @@ for (const switchTarget of [false, true]) {
 		}
 	});
 }
+
+function withSharpSAliases(t, f, run) {
+	const stat = fs.lstatSync;
+	function lookup(path) {
+		const parent = dirname(path);
+		const name = basename(path);
+		if (
+			([f.first, f.second].includes(parent) ||
+				basename(parent).startsWith(".shepherd-case-")) &&
+			["demoẞ", "demoß"].includes(name) &&
+			!stat(path, { throwIfNoEntry: false })
+		) {
+			return join(parent, name === "demoẞ" ? "demoß" : "demoẞ");
+		}
+		return path;
+	}
+	const readlink = fs.readlinkSync;
+	const realpath = fs.realpathSync.native;
+	const unlink = fs.unlinkSync;
+	const link = fs.linkSync;
+	t.mock.method(fs, "lstatSync", (path, options) =>
+		stat(lookup(path), options),
+	);
+	t.mock.method(fs, "readlinkSync", (path) => readlink(lookup(path)));
+	t.mock.method(fs.realpathSync, "native", (path) => realpath(lookup(path)));
+	t.mock.method(fs, "unlinkSync", (path) => unlink(lookup(path)));
+	t.mock.method(fs, "linkSync", (source, path) => {
+		const alternate = lookup(path);
+		return link(
+			source,
+			stat(alternate, { throwIfNoEntry: false }) ? alternate : path,
+		);
+	});
+	try {
+		syncBuiltinESMExports();
+		run();
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+}
+
+for (const switchTarget of [false, true]) {
+	test(`a sharp-S alias ${switchTarget ? "can change the target" : "keeps the existing link"}`, (t) => {
+		const f = setup(t);
+		f.reconcile([
+			["demoẞ", f.one],
+			["other", f.one],
+		]);
+		const original = identity(join(f.first, "demoẞ"));
+		withSharpSAliases(t, f, () => {
+			const target = switchTarget ? f.two : f.one;
+			const wanted = [
+				["demoß", target],
+				["other", f.one],
+			];
+			f.reconcile(wanted);
+			const path = join(f.first, "demoß");
+			assert.equal(fs.readlinkSync(path), target);
+			if (!switchTarget) {
+				assert.deepEqual(identity(path), original);
+			}
+			const plan = inspectLinks(readLinkState(f.state), f.requests(wanted));
+			assert.deepEqual(plan.conflicts, []);
+			assert.deepEqual(plan.changes, []);
+			const journal = join(f.state, "links.json");
+			const stable = identity(journal);
+			f.reconcile(wanted);
+			assert.deepEqual(identity(journal), stable);
+		});
+	});
+}
+
+test("preflight rejects both sharp-S aliases without publishing either link", (t) => {
+	const f = setup(t);
+	withSharpSAliases(t, f, () => {
+		assert.throws(
+			() =>
+				f.reconcile([
+					["demoẞ", f.one],
+					["demoß", f.two],
+				]),
+			/Conflicting skill paths:[\s\S]*demo[ẞß][\s\S]*demo[ẞß]/,
+		);
+		missing(f.first);
+		missing(f.second);
+		assert.equal(readLinkState(f.state).folders.size, 0);
+	});
+});
 
 function withoutSameDeviceState(t, state, run) {
 	const stat = fs.lstatSync;

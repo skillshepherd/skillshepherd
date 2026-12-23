@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
+	closeSync,
+	fstatSync,
 	linkSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	unlinkSync,
-	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-	caseKey,
 	entry,
 	folderEntry,
 	type Identity,
@@ -21,51 +22,31 @@ import {
 } from "./filesystem.ts";
 import { loadJournal, type PendingProbe, saveProbe } from "./state.ts";
 
-function namesByCase(names: Iterable<string>) {
-	const byCase = new Map<string, string[]>();
-	for (const name of names) {
-		const key = caseKey(name);
-		const group = byCase.get(key) ?? [];
-		group.push(name);
-		byCase.set(key, group);
-	}
-	return byCase;
-}
-
 export function liveAliases(folder: string, names: Iterable<string>) {
 	const aliases = new Map<string, string>();
-	const groups = namesByCase(names);
-	if (
-		![...groups.values()].some((group) => group.length > 1) ||
-		!folderEntry(folder)
-	) {
+	if (!folderEntry(folder)) {
 		return aliases;
 	}
-	const physical = namesByCase(readdirSync(folder));
-	for (const [key, group] of groups) {
-		const spellings = physical.get(key);
-		if (group.length < 2 || !spellings) {
+	const spellings = new Set(readdirSync(folder));
+	for (const name of names) {
+		if (spellings.has(name)) {
 			continue;
 		}
-		const links = spellings.map((name) => ({
-			name,
-			link: liveLink(join(folder, name)),
-		}));
-		for (const name of group) {
-			if (spellings.includes(name)) {
-				continue;
-			}
-			const live = liveLink(join(folder, name));
-			if (!live) {
-				continue;
-			}
-			// A folding group can contain unrelated entries. Only use the
-			// spelling if the lookup identifies one live directory entry.
-			const matches = links.filter(({ link }) => sameLink(link, live));
-			if (matches.length === 1) {
-				aliases.set(name, matches[0].name);
-			}
+		const live = liveLink(join(folder, name));
+		if (!live) {
+			continue;
 		}
+		// Let the destination resolve the spelling; Unicode casing in JS
+		// does not necessarily match the filesystem's equivalence rules.
+		const matches = [...spellings].filter((spelling) =>
+			sameLink(liveLink(join(folder, spelling)), live),
+		);
+		if (matches.length !== 1) {
+			throw new Error(
+				`Cannot identify the directory entry for ${join(folder, name)}: ${matches.join(", ")}`,
+			);
+		}
+		aliases.set(name, matches[0]);
 	}
 	return aliases;
 }
@@ -82,42 +63,44 @@ function unlinkMarkerLink(path: string, marker: Identity) {
 }
 
 function cleanProbe(probe: PendingProbe) {
-	const { path, parentIdentity, probeIdentity, names, marker } = probe;
-	if (
-		!sameDirectory(dirname(path), parentIdentity) ||
-		!entry(path)?.isDirectory()
-	) {
+	const { path, parentIdentity, probeIdentity, names, marker, container } =
+		probe;
+	const root = container ? dirname(path) : path;
+	if (!sameDirectory(dirname(root), parentIdentity)) {
 		return;
 	}
-	if (probeIdentity) {
-		if (!sameDirectory(path, probeIdentity)) {
-			return;
+	if (container && !sameDirectory(root, container)) {
+		return;
+	}
+	const ownsProbe = probeIdentity && sameDirectory(path, probeIdentity);
+	if (ownsProbe && marker?.identity) {
+		for (const name of names) {
+			unlinkMarkerLink(join(path, name), marker.identity);
 		}
-		if (marker) {
-			const source = join(path, marker.name);
+	}
+	if (marker) {
+		// Old journals kept the marker in the same directory as the names.
+		const scratch = container ? join(root, ".git") : path;
+		const ownsScratch = container
+			? marker.parentIdentity && sameDirectory(scratch, marker.parentIdentity)
+			: ownsProbe;
+		if (ownsScratch) {
+			// A marker created before its identity was saved could have been
+			// replaced. Preserve it in the reserved .git scratch directory.
 			if (marker.identity) {
-				for (const name of names) {
-					unlinkMarkerLink(join(path, name), marker.identity);
-				}
-				unlinkMarkerLink(source, marker.identity);
-			} else {
-				// The reserved marker can exist before its identity is recorded,
-				// but no candidate link can have been published at that point.
-				const stat = entry(source);
-				if (
-					stat?.isFile() &&
-					(stat.mode & 0o7777n) === 0n &&
-					stat.size === 0n &&
-					stat.nlink === 1n
-				) {
-					unlinkSync(source);
-				}
+				unlinkMarkerLink(join(scratch, marker.name), marker.identity);
+			}
+			if (container) {
+				removeEmpty(scratch);
 			}
 		}
 	}
-	// Before recording the probe identity we might only have created the
-	// empty directory at our reserved name.
-	removeEmpty(path);
+	if (ownsProbe) {
+		removeEmpty(path);
+	}
+	if (container) {
+		removeEmpty(root);
+	}
 }
 
 export function recoverCaseProbe(directory: string) {
@@ -133,20 +116,11 @@ export function caseConflicts(
 	folder: string,
 	names: Iterable<string>,
 ) {
-	let candidates = [...namesByCase(names).values()].filter(
-		(group) => group.length > 1,
-	);
-	if (!candidates.length) {
+	// Live aliases and occupied paths were already checked by inspection.
+	// Only names that are absent can collide with one another on creation.
+	const candidates = [...names].filter((name) => !entry(join(folder, name)));
+	if (candidates.length < 2) {
 		return [];
-	}
-	if (folderEntry(folder)) {
-		const existing = new Set(readdirSync(folder));
-		candidates = candidates.filter(
-			(group) => !group.every((name) => existing.has(name)),
-		);
-		if (!candidates.length) {
-			return [];
-		}
 	}
 
 	let ancestor = folder;
@@ -155,64 +129,71 @@ export function caseConflicts(
 		ancestor = dirname(ancestor);
 		parent = folderEntry(ancestor);
 	}
-	// Probe within the destination filesystem, away from wanted skill paths.
-	const probe = join(ancestor, `.shepherd-case-${randomUUID()}`);
-	if (entry(probe)) {
-		throw new Error(`Name probe path already exists: ${probe}`);
-	}
-	const marker: NonNullable<PendingProbe["marker"]> = {
-		name: `.marker-${randomUUID()}`,
-	};
+	const root = join(ancestor, `.shepherd-case-${randomUUID()}`);
+	const probe = join(root, ".shepherd-case-entries");
+	const scratch = join(root, ".git");
+	const marker = { name: `.marker-${randomUUID()}` };
 	const pending: PendingProbe = {
 		path: probe,
 		parentIdentity: identity(parent),
-		names: candidates.flat(),
+		names: candidates,
 		marker,
 	};
 	saveProbe(directory, pending);
 	try {
-		mkdirSync(probe, { mode: 0o700 });
-	} catch (error) {
-		saveProbe(directory);
-		throw error;
-	}
-	const conflicts: string[] = [];
-	try {
-		const stat = folderEntry(probe);
-		if (!stat) {
-			throw new Error(`Name probe disappeared: ${probe}`);
-		}
-		pending.probeIdentity = identity(stat);
+		pending.container = identity(mkdirProbeDirectory(root));
 		saveProbe(directory, pending);
-		const source = join(probe, marker.name);
-		writeFileSync(source, "", { flag: "wx", mode: 0 });
-		const markerStat = entry(source);
-		if (!markerStat?.isFile()) {
-			throw new Error(`Name probe marker disappeared: ${source}`);
-		}
-		const markerIdentity = identity(markerStat);
-		marker.identity = markerIdentity;
+		pending.probeIdentity = identity(mkdirProbeDirectory(probe));
+		const markerParent = mkdirProbeDirectory(scratch);
+		const source = join(scratch, marker.name);
+		pending.marker = { ...marker, parentIdentity: identity(markerParent) };
 		saveProbe(directory, pending);
-		for (const group of candidates) {
-			for (const [index, name] of group.entries()) {
-				const path = join(probe, name);
-				if (!ownsMarkerLink(source, markerIdentity)) {
-					throw new Error(`Name probe marker changed: ${source}`);
-				}
-				// Publish one spelling at a time; any later spelling that
-				// resolves to this inode aliases it on this filesystem.
+		const descriptor = openSync(source, "wx", 0);
+		try {
+			pending.marker.identity = identity(
+				fstatSync(descriptor, { bigint: true }),
+			);
+			saveProbe(directory, pending);
+		} finally {
+			closeSync(descriptor);
+		}
+		const markerIdentity = pending.marker.identity;
+		const published: string[] = [];
+		for (const name of candidates) {
+			const path = join(probe, name);
+			if (!ownsMarkerLink(source, markerIdentity)) {
+				throw new Error(`Name probe marker changed: ${source}`);
+			}
+			try {
 				linkSync(source, path);
-				for (const other of group.slice(index + 1)) {
-					if (ownsMarkerLink(join(probe, other), markerIdentity)) {
-						conflicts.push(join(folder, name), join(folder, other));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+					throw error;
+				}
+				// Find the conflicting spelling by removing the links we
+				// published until the new spelling no longer resolves.
+				for (const earlier of published) {
+					unlinkMarkerLink(join(probe, earlier), markerIdentity);
+					if (!entry(path)) {
+						return [join(folder, earlier), join(folder, name)];
 					}
 				}
-				unlinkMarkerLink(path, markerIdentity);
+				throw error;
 			}
+			published.push(name);
 		}
+		return [];
 	} finally {
 		cleanProbe(pending);
 		saveProbe(directory);
 	}
-	return conflicts;
+}
+
+function mkdirProbeDirectory(path: string) {
+	mkdirSync(path, { mode: 0o700 });
+	const stat = folderEntry(path);
+	if (!stat) {
+		throw new Error(`Name probe directory disappeared: ${path}`);
+	}
+	return stat;
 }

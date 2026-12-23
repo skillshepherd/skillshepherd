@@ -44,10 +44,6 @@ export function removeEmpty(path: string) {
 	}
 }
 
-export function caseKey(name: string) {
-	return name.normalize("NFD").toUpperCase();
-}
-
 export function liveLink(path: string): LinkIdentity | undefined {
 	const stat = entry(path);
 	if (stat?.isSymbolicLink()) {
